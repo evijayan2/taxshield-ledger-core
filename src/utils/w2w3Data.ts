@@ -1,6 +1,6 @@
 import { Employee, Organization, PayStub } from '../types';
 import { findDistrictByPsdCode } from './paSchoolDistricts';
-import { getActiveRates } from './taxEngine';
+import { getActiveRates, getRecordYear } from './taxEngine';
 
 export interface W2LocalLine {
   localWages: number;
@@ -86,10 +86,9 @@ export function formatCurrency(amount: number): string {
  */
 export function formatMaskedSsn(ssnLastFour: string): string {
   if (!ssnLastFour) return 'XXX-XX-0000';
-  if (ssnLastFour.length === 9 && !ssnLastFour.includes('-')) {
-    return `${ssnLastFour.slice(0, 3)}-${ssnLastFour.slice(3, 5)}-${ssnLastFour.slice(5)}`;
-  }
-  return `XXX-XX-${ssnLastFour.padStart(4, '0')}`;
+  const digits = ssnLastFour.replace(/\D/g, '');
+  if (!digits) return 'XXX-XX-0000';
+  return `XXX-XX-${digits.slice(-4).padStart(4, '0')}`;
 }
 
 /**
@@ -104,9 +103,11 @@ export function calculateEmployeeW2(
   employee: Employee,
   payStubs: PayStub[],
   org: Organization,
-  year: number = new Date().getFullYear()
+  year: number = new Date().getUTCFullYear()
 ): W2EmployeeSummary {
-  const empStubs = payStubs.filter(s => s.employeeId === employee.id);
+  const empStubs = payStubs.filter(
+    s => s.employeeId === employee.id && getRecordYear(s.payDate || s.periodEnd || s.periodStart) === year
+  );
 
   let gross = empStubs.reduce((sum, s) => sum + (s.grossEarnings || 0), 0);
   let fedTax = empStubs.reduce((sum, s) => sum + (s.federalIncomeTax || 0), 0);

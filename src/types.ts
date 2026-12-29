@@ -29,6 +29,7 @@ export interface Company {
   routingNumber?: string;
   accountNumber?: string;
   mercuryApiKey?: string;
+  mercuryApiKeyConfigured?: boolean;
   mercuryAccountId?: string;
   mercuryEnvironment?: 'SANDBOX' | 'PRODUCTION';
   status?: 'ACTIVE' | 'DISSOLVED';

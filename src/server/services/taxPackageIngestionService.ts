@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, verify as cryptoVerify } from 'node:crypto';
 import { prisma } from '../../lib/prisma';
 import { recordAuditLog } from '../../lib/audit';
 import { logInfo, logWarn, logError } from '../../lib/logger';
@@ -128,6 +128,31 @@ export function verifyPackageChecksum(pkg: any): boolean {
   return pkg.manifestChecksum === expected;
 }
 
+const ED25519_SIGNATURE_PREFIX = 'ed25519:';
+
+function normalizePem(pem: string): string {
+  return pem.replace(/\\n/g, '\n').trim();
+}
+
+/**
+ * Verifies an Ed25519 signature over `pkg.manifestChecksum` against a pinned PEM public key.
+ */
+export function verifyPackageSignature(pkg: any, publicKeyPem?: string): boolean {
+  const key = normalizePem(publicKeyPem || process.env.TAXPACK_PUBLIC_KEY || '');
+  if (!key || !pkg?.manifestChecksum || typeof pkg?.manifestSignature !== 'string') {
+    return false;
+  }
+  if (!pkg.manifestSignature.startsWith(ED25519_SIGNATURE_PREFIX)) {
+    return false;
+  }
+  try {
+    const sigBuf = Buffer.from(pkg.manifestSignature.slice(ED25519_SIGNATURE_PREFIX.length), 'base64');
+    return cryptoVerify(null, Buffer.from(pkg.manifestChecksum, 'utf8'), key, sigBuf);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Evaluates flat-rate tax calculation test case.
  */
@@ -231,6 +256,8 @@ export function evaluatePackageTestCases(
   return { passed: errors.length === 0, totalTested, errors };
 }
 
+const MAX_TAXPACK_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
+
 /**
  * Fetches the available sealed packages catalog from package server.
  * @param serverUrl - Optional base URL of package distribution server
@@ -250,18 +277,26 @@ export async function fetchRemotePackageCatalog(
   const targetUrl = `${baseUrl}/packages`;
   try {
     const res = await fetch(targetUrl, {
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
-      return { success: false, packages: [], error: `HTTP ${res.status}: ${res.statusText}` };
+      return { success: false, packages: [], error: `HTTP ${res.status}` };
     }
-    const data = (await res.json()) as { packages?: IRemotePackageCatalogItem[] };
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('json')) {
+      return { success: false, packages: [], error: 'Unexpected response content type from package server' };
+    }
+    const rawText = await res.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_TAXPACK_RESPONSE_BYTES) {
+      return { success: false, packages: [], error: 'Package catalog exceeds maximum allowed size' };
+    }
+    const data = JSON.parse(rawText) as { packages?: IRemotePackageCatalogItem[] };
     return { success: true, packages: Array.isArray(data.packages) ? data.packages : [] };
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logWarn(`Failed to connect to package distribution server at ${targetUrl}: ${msg}`);
-    return { success: false, packages: [], error: `Could not connect to package server: ${msg}` };
+    logWarn('Failed to connect to package distribution server', { error: err });
+    return { success: false, packages: [], error: 'Could not connect to package server.' };
   }
 }
 
@@ -282,18 +317,40 @@ export async function fetchAndVerifyPackage(
   const targetUrl = `${baseUrl}/packages/${encodeURIComponent(fileName)}`;
   try {
     const res = await fetch(targetUrl, {
+      redirect: 'error',
       signal: AbortSignal.timeout(10000),
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
       return { success: false, error: `Failed to download package: HTTP ${res.status}` };
     }
-    const pkg = JSON.parse(await res.text());
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('json')) {
+      return { success: false, error: 'Unexpected response content type for package download' };
+    }
+    const rawText = await res.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_TAXPACK_RESPONSE_BYTES) {
+      return { success: false, error: 'Package payload exceeds maximum allowed size' };
+    }
+    const pkg = JSON.parse(rawText);
     if (!pkg.packageCode || !Array.isArray(pkg.rules)) {
       return { success: false, error: 'Package payload is missing required schema fields' };
     }
     if (!verifyPackageChecksum(pkg)) {
       return { success: false, error: `Manifest checksum verification failed for ${pkg.packageCode}` };
+    }
+    const pinnedPublicKey = (process.env.TAXPACK_PUBLIC_KEY || '').trim();
+    const requireSig = process.env.TAXPACK_REQUIRE_SIGNATURE === 'true' || Boolean(pinnedPublicKey);
+    const allowUnsignedProd = process.env.TAXPACK_ALLOW_UNSIGNED === 'true';
+    if (requireSig) {
+      if (!verifyPackageSignature(pkg, pinnedPublicKey)) {
+        return { success: false, error: `Ed25519 signature verification failed for ${pkg.packageCode}` };
+      }
+    } else if (process.env.NODE_ENV === 'production' && !allowUnsignedProd) {
+      return {
+        success: false,
+        error: 'TAXPACK_PUBLIC_KEY must be configured in production to verify tax package signatures.',
+      };
     }
     return { success: true, package: pkg };
   } catch (err: unknown) {
@@ -302,31 +359,41 @@ export async function fetchAndVerifyPackage(
   }
 }
 
+type PrismaTx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
 /**
- * Upserts a tax jurisdiction record in database.
+ * Upserts a tax jurisdiction record in database within a transaction.
  */
-async function upsertJurisdiction(j: { code: string; name: string; level: string; state?: string | null }) {
-  const existing = await prisma.taxJurisdiction.findUnique({ where: { code: j.code } });
+async function upsertJurisdiction(
+  tx: PrismaTx,
+  j: { code: string; name: string; level: string; state?: string | null }
+) {
+  const existing = await tx.taxJurisdiction.findUnique({ where: { code: j.code } });
   if (existing) {
-    return prisma.taxJurisdiction.update({
+    return tx.taxJurisdiction.update({
       where: { code: j.code },
       data: { name: j.name, level: j.level, state: j.state || null },
     });
   }
-  return prisma.taxJurisdiction.create({
+  return tx.taxJurisdiction.create({
     data: { code: j.code, name: j.name, level: j.level, state: j.state || null },
   });
 }
 
 /**
- * Ingests a rule and version into database.
+ * Ingests a rule and version into database atomically inside a transaction.
  */
-async function persistRuleAndVersion(rule: any, jId: string, options: IIngestionOptions): Promise<number> {
-  let ruleRec = await prisma.taxRule.findFirst({
+async function persistRuleAndVersion(
+  tx: PrismaTx,
+  rule: any,
+  jId: string,
+  options: IIngestionOptions
+): Promise<number> {
+  let ruleRec = await tx.taxRule.findFirst({
     where: { jurisdictionId: jId, ruleCode: rule.ruleCode },
   });
   if (!ruleRec) {
-    ruleRec = await prisma.taxRule.create({
+    ruleRec = await tx.taxRule.create({
       data: {
         jurisdictionId: jId,
         ruleCode: rule.ruleCode,
@@ -338,10 +405,17 @@ async function persistRuleAndVersion(rule: any, jId: string, options: IIngestion
   }
 
   for (const ver of rule.versions || []) {
+    const verStart = new Date(ver.effectiveFrom || Date.now());
+    const verEnd = ver.effectiveTo ? new Date(ver.effectiveTo) : null;
     if (options.activateImmediately) {
-      await prisma.taxRuleVersion.updateMany({
-        where: { ruleId: ruleRec.id, status: 'ACTIVE' },
-        data: { status: 'SUPERSEDED', effectiveEnd: new Date(ver.effectiveFrom || Date.now()) },
+      await tx.taxRuleVersion.updateMany({
+        where: {
+          ruleId: ruleRec.id,
+          status: 'ACTIVE',
+          ...(verEnd ? { effectiveStart: { lte: verEnd } } : {}),
+          OR: [{ effectiveEnd: null }, { effectiveEnd: { gte: verStart } }],
+        },
+        data: { status: 'SUPERSEDED', effectiveEnd: verStart },
       });
     }
     const citation = ver.citations?.[0] || {};
@@ -353,7 +427,7 @@ async function persistRuleAndVersion(rule: any, jId: string, options: IIngestion
       testCases: ver.testCases,
     };
 
-    await prisma.taxRuleVersion.create({
+    await tx.taxRuleVersion.create({
       data: {
         ruleId: ruleRec.id,
         versionNumber: ver.versionNumber || 1,
@@ -365,8 +439,8 @@ async function persistRuleAndVersion(rule: any, jId: string, options: IIngestion
         sourcePublisher: citation.authority || 'GOVERNMENT_AUTHORITY',
         statuteReference: citation.statuteReference || 'Statutory Authority',
         citationTier: (citation.citationTier || 'TIER_1_OFFICIAL') as any,
-        effectiveStart: new Date(ver.effectiveFrom || Date.now()),
-        effectiveEnd: ver.effectiveTo ? new Date(ver.effectiveTo) : null,
+        effectiveStart: verStart,
+        effectiveEnd: verEnd,
         activatedAt: options.activateImmediately ? new Date() : null,
         activatedBy: options.activateImmediately ? options.actorId : null,
       },
@@ -409,18 +483,20 @@ export async function ingestPackageIntoLedger(
   }
 
   try {
-    const jMap = new Map<string, string>();
-    for (const j of pkg.jurisdictions || []) {
-      const rec = await upsertJurisdiction(j);
-      jMap.set(j.code, rec.id);
-    }
-    for (const rule of pkg.rules || []) {
-      const jId = jMap.get(rule.jurisdictionCode || pkg.jurisdictionCode);
-      if (!jId) continue;
-      const count = await persistRuleAndVersion(rule, jId, options);
-      result.rulesIngested++;
-      result.versionsCreated += count;
-    }
+    await prisma.$transaction(async (tx) => {
+      const jMap = new Map<string, string>();
+      for (const j of pkg.jurisdictions || []) {
+        const rec = await upsertJurisdiction(tx, j);
+        jMap.set(j.code, rec.id);
+      }
+      for (const rule of pkg.rules || []) {
+        const jId = jMap.get(rule.jurisdictionCode || pkg.jurisdictionCode);
+        if (!jId) continue;
+        const count = await persistRuleAndVersion(tx, rule, jId, options);
+        result.rulesIngested++;
+        result.versionsCreated += count;
+      }
+    });
     if (options.companyId) {
       await recordAuditLog({
         companyId: options.companyId,

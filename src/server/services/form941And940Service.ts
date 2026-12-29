@@ -6,6 +6,7 @@
 
 import type { Employee, Organization, PayStub } from '../../types';
 import { getActiveRates, getRecordYear } from '../../utils/taxEngine';
+import { escapeCsvCell } from '../../lib/csv';
 
 export interface Form941MonthlyBreakdown {
   monthIndex: 1 | 2 | 3;
@@ -93,7 +94,17 @@ export function buildForm941Worksheet(
   });
 
   const uniqueEmps = new Set(quarterStubs.map((s) => s.employeeId));
+  const rates = getActiveRates(new Date(Date.UTC(taxYear, startMonth - 1, 15)));
+  const ssWageCap = rates.socialSecurityWageCap;
+  const yearToQuarterEndStubs = (payStubs || []).filter((s) => {
+    const y = getRecordYear(s.payDate || s.periodEnd || s.periodStart);
+    const m = getPayStubMonth(s);
+    return y === taxYear && m <= startMonth + 2;
+  }).sort((a, b) => (a.payDate || a.periodEnd || '').localeCompare(b.payDate || b.periodEnd || ''));
+
+  const ytdSsWagesByEmp = new Map<string, number>();
   let line2Wages = 0;
+  let line5aTaxableSsWages = 0;
   let line3Fit = 0;
   let totalEeSs = 0;
   let totalErSs = 0;
@@ -102,8 +113,17 @@ export function buildForm941Worksheet(
 
   const monthlyTotals: Record<number, number> = { 0: 0, 1: 0, 2: 0 };
 
-  for (const stub of quarterStubs) {
+  for (const stub of yearToQuarterEndStubs) {
     const gross = stub.grossEarnings || 0;
+    const prevYtd = ytdSsWagesByEmp.get(stub.employeeId) || 0;
+    const taxableSsThisStub = typeof ssWageCap === 'number'
+      ? Math.max(0, Math.min(gross, ssWageCap - prevYtd))
+      : gross;
+    ytdSsWagesByEmp.set(stub.employeeId, prevYtd + gross);
+
+    const m = getPayStubMonth(stub);
+    if (getQuarterForMonth(m) !== quarter) continue;
+
     const fit = stub.federalIncomeTax || 0;
     const eeSs = stub.socialSecurityTax || 0;
     const erSs = stub.employerSocialSecurity || 0;
@@ -111,13 +131,14 @@ export function buildForm941Worksheet(
     const erMed = stub.employerMedicare || 0;
 
     line2Wages += gross;
+    line5aTaxableSsWages += taxableSsThisStub;
     line3Fit += fit;
     totalEeSs += eeSs;
     totalErSs += erSs;
     totalEeMed += eeMed;
     totalErMed += erMed;
 
-    const mIdx = getPayStubMonth(stub) - startMonth;
+    const mIdx = m - startMonth;
     if (mIdx >= 0 && mIdx <= 2) {
       monthlyTotals[mIdx] += fit + eeSs + erSs + eeMed + erMed;
     }
@@ -143,7 +164,7 @@ export function buildForm941Worksheet(
     line1EmployeesCount: uniqueEmps.size,
     line2WagesTipsComp: round2(line2Wages),
     line3FederalIncomeTaxWithheld: line3Rounded,
-    line5aTaxableSsWages: round2(line2Wages),
+    line5aTaxableSsWages: round2(line5aTaxableSsWages),
     line5aSsTax,
     line5cTaxableMedWages: round2(line2Wages),
     line5cMedTax,
@@ -165,9 +186,12 @@ export function buildForm940Worksheet(
   payStubs: PayStub[],
   taxYear: number
 ): Form940Worksheet {
-  const rates = getActiveRates(new Date(taxYear, 6, 1));
+  const rates = getActiveRates(new Date(Date.UTC(taxYear, 6, 1)));
   const futaRate = rates.futaRate;
-  const futaWageCap = rates.futaWageCap ?? 7000;
+  if (typeof rates.futaWageCap !== 'number' || !Number.isFinite(rates.futaWageCap)) {
+    throw new Error(`Required FUTA wage cap (FED_FUTA.wageCap) missing from Tax Rules Engine for ${taxYear}`);
+  }
+  const futaWageCap = rates.futaWageCap;
   const isCorporateEntity = org.entityType === 'S_CORP' || org.entityType === 'C_CORP';
 
   const yearStubs = (payStubs || []).filter((s) => getRecordYear(s.payDate || s.periodEnd || s.periodStart) === taxYear);
@@ -262,7 +286,7 @@ export function generateForm941Csv(ws: Form941Worksheet): string {
       m.taxLiability.toFixed(2),
     ]),
   ];
-  return rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  return rows.map((r) => r.map((c) => escapeCsvCell(c)).join(',')).join('\r\n');
 }
 
 /**
@@ -289,5 +313,5 @@ export function generateForm940Csv(ws: Form940Worksheet): string {
       q.taxLiability.toFixed(2),
     ]),
   ];
-  return rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  return rows.map((r) => r.map((c) => escapeCsvCell(c)).join(',')).join('\r\n');
 }

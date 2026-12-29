@@ -96,7 +96,7 @@ describe('W2 & W3 Data Engine', () => {
 
   it('should format masked SSN correctly', () => {
     expect(formatMaskedSsn('1234')).toBe('XXX-XX-1234');
-    expect(formatMaskedSsn('123456789')).toBe('123-45-6789');
+    expect(formatMaskedSsn('123456789')).toBe('XXX-XX-6789');
   });
 
   it('should calculate individual W2 boxes from pay stubs', () => {
@@ -192,5 +192,20 @@ describe('W2 & W3 Data Engine', () => {
     expect(summary.boxes.localLines?.[0].localTax).toBe(60);
     expect(summary.boxes.localLines?.[1].localityName).toBe('Mt Lebanon SD');
     expect(summary.boxes.localLines?.[1].localTax).toBe(30);
+  });
+
+  it('should strictly filter pay stubs by requested tax year', () => {
+    const priorYearStub: PayStub = {
+      ...samplePayStub,
+      id: 'stub-2025',
+      periodStart: '2025-12-01',
+      periodEnd: '2025-12-15',
+      payDate: '2025-12-16',
+      grossEarnings: 5000,
+    };
+    const summary2026 = calculateEmployeeW2(sampleEmployee, [samplePayStub, priorYearStub], sampleOrg, 2026);
+    expect(summary2026.boxes.box1Wages).toBe(3076.92);
+    const summary2025 = calculateEmployeeW2(sampleEmployee, [samplePayStub, priorYearStub], sampleOrg, 2025);
+    expect(summary2025.boxes.box1Wages).toBe(5000);
   });
 });

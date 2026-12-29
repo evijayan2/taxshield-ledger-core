@@ -62,6 +62,7 @@ describe('Mercury Service', () => {
     const result = await disburseMercuryTaxPayment('test', 'SANDBOX', {
       accountId: 'acc_123',
       amount: 450.00,
+      idempotencyKey: 'tax-test-0001',
       paymentMethod: 'ach',
       txpAddenda: 'TXP*123456789*01101*260331*45000*M*~',
     });
@@ -85,6 +86,7 @@ describe('Mercury Service', () => {
     const result = await disburseMercuryTaxPayment('secret-token:api-sandbox:valid_key', 'SANDBOX', {
       accountId: 'acc_123',
       amount: 13.00,
+      idempotencyKey: 'tax-test-0002',
       recipientName: 'PA Department of Revenue',
       recipientRoutingNumber: '021000021',
       recipientAccountNumber: '987654321',
@@ -101,6 +103,7 @@ describe('Mercury Service', () => {
       disburseMercuryTaxPayment('secret-token:api-prod:key', 'PRODUCTION', {
         accountId: 'acc_123',
         amount: 100.00,
+        idempotencyKey: 'tax-test-0003',
       })
     ).rejects.toThrow('Mercury recipientId or explicit recipientRoutingNumber and recipientAccountNumber are required.');
   });
@@ -109,6 +112,7 @@ describe('Mercury Service', () => {
     const demoRes = await disburseMercurySalaryPayment('test', 'SANDBOX', {
       accountId: 'acc_123',
       amount: 1250.50,
+      idempotencyKey: 'salary-test-0001',
       recipientName: 'Jane Doe',
     });
     expect(demoRes.success).toBe(true);
@@ -129,6 +133,7 @@ describe('Mercury Service', () => {
     const liveRes = await disburseMercurySalaryPayment('secret-token:api-sandbox:valid', 'SANDBOX', {
       accountId: 'acc_123',
       amount: 1250.50,
+      idempotencyKey: 'salary-test-0002',
       recipientName: 'Jane Doe',
       recipientRoutingNumber: '031000053',
       recipientAccountNumber: '1234567890',

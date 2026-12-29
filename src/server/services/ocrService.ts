@@ -214,11 +214,99 @@ export function parseReceiptText(
   };
 }
 
+const MAX_RECEIPT_BYTES = 10 * 1024 * 1024; // 10 MB
+const OCR_TIMEOUT_MS = 15_000;
+const ALLOWED_IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/;
+
+function hasValidImageMagicBytes(buffer: Buffer, mimeSubtype?: string): boolean {
+  if (buffer.length < 12) return false;
+  const isPng =
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a;
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isWebp =
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+  if (mimeSubtype === 'png') return isPng;
+  if (mimeSubtype === 'jpeg') return isJpeg;
+  if (mimeSubtype === 'webp') return isWebp;
+  return isPng || isJpeg || isWebp;
+}
+
+function decodeAndValidateImageBuffer(payload: { fileUrl?: string; base64Data?: string }): Buffer {
+  if (payload.fileUrl !== undefined && payload.fileUrl !== '') {
+    const match = payload.fileUrl.match(ALLOWED_IMAGE_DATA_URL);
+    if (!match) {
+      throw new Error('Invalid fileUrl: only data:image/(png|jpeg|webp);base64,... URIs are allowed.');
+    }
+    const mimeSubtype = match[1];
+    const b64Body = match[2].replace(/\s+/g, '');
+    const estimatedBytes = Math.floor((b64Body.length * 3) / 4);
+    if (estimatedBytes > MAX_RECEIPT_BYTES) {
+      throw new Error('Receipt image exceeds maximum allowed size of 10MB.');
+    }
+    const buffer = Buffer.from(b64Body, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_RECEIPT_BYTES) {
+      throw new Error('Receipt image decoded size is invalid or exceeds 10MB.');
+    }
+    if (!hasValidImageMagicBytes(buffer, mimeSubtype)) {
+      throw new Error('Receipt image bytes do not match the declared image MIME type.');
+    }
+    return buffer;
+  }
+
+  if (payload.base64Data) {
+    const b64Body = payload.base64Data.replace(/\s+/g, '');
+    const estimatedBytes = Math.floor((b64Body.length * 3) / 4);
+    if (estimatedBytes > MAX_RECEIPT_BYTES) {
+      throw new Error('Receipt image exceeds maximum allowed size of 10MB.');
+    }
+    const buffer = Buffer.from(b64Body, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_RECEIPT_BYTES) {
+      throw new Error('Receipt image decoded size is invalid or exceeds 10MB.');
+    }
+    if (!hasValidImageMagicBytes(buffer)) {
+      throw new Error('Receipt image bytes do not match a supported format (PNG, JPEG, WebP).');
+    }
+    return buffer;
+  }
+
+  throw new Error('No image bytes provided for OCR processing.');
+}
+
+async function recognizeWithTimeout(buffer: Buffer, timeoutMs: number): Promise<string> {
+  const { createWorker } = await import('tesseract.js');
+  const worker = await createWorker('eng');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('OCR processing timed out.')), timeoutMs);
+    });
+    const ret = await Promise.race([worker.recognize(buffer), timeoutPromise]);
+    return ret.data.text;
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      await worker.terminate();
+    } catch (terminateErr) {
+      logWarn('Failed to terminate OCR worker cleanly', { error: terminateErr });
+    }
+  }
+}
+
 /**
  * Asynchronously processes receipt scan payloads from client uploads.
- * Supports raw text, base64 data, and image URLs via Tesseract OCR engine.
+ * Only validated base64 image data URIs (png/jpeg/webp, <=10MB) or raw base64/text are accepted
+ * to prevent SSRF and local file reads.
  *
- * @param payload - Scan payload containing rawText or base64 data
+ * @param payload - Scan payload containing rawText, base64Data, or validated data:image URI
  * @returns Promise resolving to ExtractedReceiptResult
  */
 export async function processReceiptScan(payload: {
@@ -229,31 +317,27 @@ export async function processReceiptScan(payload: {
 }): Promise<ExtractedReceiptResult> {
   let text = payload.rawText || '';
 
-  // If rawText is not provided, but an image fileUrl or base64 data is present, run OCR
+  // Always reject disallowed fileUrl schemes/paths even if rawText is supplied
+  if (payload.fileUrl !== undefined && payload.fileUrl !== '' && !ALLOWED_IMAGE_DATA_URL.test(payload.fileUrl)) {
+    throw new Error('Invalid fileUrl: only data:image/(png|jpeg|webp);base64,... URIs are allowed.');
+  }
+
   if (!text) {
-    const isImage = (payload.fileUrl && payload.fileUrl.startsWith('data:image/')) ||
-      (payload.fileName && /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(payload.fileName));
+    const isImage =
+      Boolean(payload.fileUrl) ||
+      Boolean(payload.fileName && /\.(png|jpe?g|webp)$/i.test(payload.fileName));
 
     if (isImage) {
-      try {
-        const { createWorker } = await import('tesseract.js');
-        const worker = await createWorker('eng');
-        const imgSource = payload.fileUrl || (payload.base64Data ? Buffer.from(payload.base64Data, 'base64') : null);
-        if (imgSource) {
-          const ret = await worker.recognize(imgSource);
-          text = ret.data.text;
-        }
-        await worker.terminate();
-      } catch (ocrErr) {
-        logWarn('OCR image extraction error, falling back to text decode', { error: ocrErr });
-      }
+      const imageBuffer = decodeAndValidateImageBuffer(payload);
+      text = await recognizeWithTimeout(imageBuffer, OCR_TIMEOUT_MS);
     } else if (payload.base64Data) {
-      try {
-        const buffer = Buffer.from(payload.base64Data, 'base64');
-        text = buffer.toString('utf-8');
-      } catch (err) {
-        logWarn('Failed to decode base64 receipt text', { error: err });
+      const b64Body = payload.base64Data.replace(/\s+/g, '');
+      const estimatedBytes = Math.floor((b64Body.length * 3) / 4);
+      if (estimatedBytes > MAX_RECEIPT_BYTES) {
+        throw new Error('Receipt text payload exceeds maximum allowed size of 10MB.');
       }
+      const buffer = Buffer.from(b64Body, 'base64');
+      text = buffer.toString('utf-8');
     }
   }
 

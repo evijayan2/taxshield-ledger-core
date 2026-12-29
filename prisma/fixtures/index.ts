@@ -43,9 +43,28 @@ export interface TaxRulesBundle {
 }
 
 /**
+ * Selects the rule version active on `asOfDate` (or latest prior/available version if outside windows).
+ */
+export function selectEffectiveVersion(versions: any[], asOfDate: Date = new Date()): any | undefined {
+  if (!Array.isArray(versions) || versions.length === 0) return undefined;
+  const sorted = [...versions].sort(
+    (a, b) => new Date(a.effectiveFrom || 0).getTime() - new Date(b.effectiveFrom || 0).getTime()
+  );
+  const ts = asOfDate.getTime();
+  const active = sorted.find((v) => {
+    const start = new Date(v.effectiveFrom || 0).getTime();
+    const end = v.effectiveTo ? new Date(v.effectiveTo).getTime() : Infinity;
+    return ts >= start && ts <= end;
+  });
+  if (active) return active;
+  const prior = sorted.filter((v) => new Date(v.effectiveFrom || 0).getTime() <= ts);
+  return prior.length > 0 ? prior[prior.length - 1] : sorted[0];
+}
+
+/**
  * Extracts jurisdictions and rules exclusively from a compiled .taxpack.json package.
  */
-function extractFromTaxpack(taxpack: any): TaxRulesBundle {
+function extractFromTaxpack(taxpack: any, asOfDate: Date = new Date()): TaxRulesBundle {
   const jurisdictions: TaxJurisdictionFixture[] = (taxpack.jurisdictions || []).map((j: any) => ({
     code: j.code,
     name: j.name,
@@ -55,7 +74,7 @@ function extractFromTaxpack(taxpack: any): TaxRulesBundle {
 
   const rules: TaxRuleFixture[] = [];
   for (const r of taxpack.rules || []) {
-    const v = r.versions?.[0];
+    const v = selectEffectiveVersion(r.versions || [], asOfDate);
     if (!v) continue;
     const citation = v.citations?.[0] || {};
     rules.push({
@@ -85,7 +104,7 @@ function extractFromTaxpack(taxpack: any): TaxRulesBundle {
 /**
  * Combines all tax rule packages sealed by the packaging engine.
  */
-export function getAllTaxRuleFixtures(): TaxRulesBundle {
+export function getAllTaxRuleFixtures(asOfDate: Date = new Date()): TaxRulesBundle {
   const taxpacks = [
     fedPack,
     paStatePack,
@@ -97,7 +116,7 @@ export function getAllTaxRuleFixtures(): TaxRulesBundle {
     ohStatePack,
     flStatePack,
   ];
-  const packBundles = taxpacks.map(extractFromTaxpack);
+  const packBundles = taxpacks.map((pack) => extractFromTaxpack(pack, asOfDate));
 
   const jurisdictions: TaxJurisdictionFixture[] = packBundles.flatMap((b) => b.jurisdictions);
   const rules: TaxRuleFixture[] = packBundles.flatMap((b) => b.rules);

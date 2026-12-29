@@ -13,8 +13,8 @@ import {
 import { prisma } from '../../src/lib/prisma';
 import { recordAuditLog } from '../../src/lib/audit';
 
-vi.mock('../../src/lib/prisma', () => ({
-  prisma: {
+const prismaMock = vi.hoisted(() => {
+  const mock: Record<string, any> = {
     taxJurisdiction: {
       findUnique: vi.fn(),
       update: vi.fn(),
@@ -28,7 +28,13 @@ vi.mock('../../src/lib/prisma', () => ({
       updateMany: vi.fn(),
       create: vi.fn(),
     },
-  },
+  };
+  mock.$transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(mock));
+  return mock;
+});
+
+vi.mock('../../src/lib/prisma', () => ({
+  prisma: prismaMock,
 }));
 
 vi.mock('../../src/lib/audit', () => ({
@@ -188,22 +194,24 @@ describe('taxPackageIngestionService (Shared Core)', () => {
     it('fetches packages from server successfully', async () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
         ok: true,
-        json: async () => ({
-          packages: [
-            {
-              packageCode: 'US-FED-2026',
-              name: 'Federal Rules',
-              version: '1.0.0',
-              jurisdictionCode: 'US-FED',
-              manifestChecksum: 'sha256:fed123',
-              ruleCount: 3,
-              sizeBytes: 4096,
-              fileName: 'US-FED-2026.taxpack.json',
-              downloadUrl: '/packages/US-FED-2026.taxpack.json',
-              generatedAt: '2026-01-01',
-            },
-          ],
-        }),
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () =>
+          JSON.stringify({
+            packages: [
+              {
+                packageCode: 'US-FED-2026',
+                name: 'Federal Rules',
+                version: '1.0.0',
+                jurisdictionCode: 'US-FED',
+                manifestChecksum: 'sha256:fed123',
+                ruleCount: 3,
+                sizeBytes: 4096,
+                fileName: 'US-FED-2026.taxpack.json',
+                downloadUrl: '/packages/US-FED-2026.taxpack.json',
+                generatedAt: '2026-01-01',
+              },
+            ],
+          }),
       } as any);
 
       const res = await fetchRemotePackageCatalog('http://localhost:3333');
@@ -230,6 +238,7 @@ describe('taxPackageIngestionService (Shared Core)', () => {
 
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
         ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
         text: async () => JSON.stringify(fakePkg),
       } as any);
 

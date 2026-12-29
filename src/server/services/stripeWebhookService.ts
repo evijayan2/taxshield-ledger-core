@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { prisma } from '../../lib/prisma';
 import { recordAuditLog } from '../../lib/audit';
 import { logInfo, logError } from '../../lib/logger';
+import { toCents, fromCents } from '../../lib/money';
+import { isValidStatusTransition, type InvoiceStatus } from './invoicingService';
 
 export interface StripeWebhookSessionPayload {
   id: string;
@@ -27,20 +29,21 @@ export interface SplitSettlementResult {
 }
 
 /**
- * Calculates estimated Stripe processing fee based on payment rail.
+ * Calculates estimated Stripe processing fee based on payment rail using integer-cent math.
  * @param amountInDollars Total transaction dollar amount.
  * @param rail Payment rail: 'card' (2.9% + $0.30) or 'ach' (0.8% capped at $5.00).
  * @returns Processing fee in dollars, rounded to 2 decimals.
  */
 export function calculateStripeFee(amountInDollars: number, rail: 'card' | 'ach' = 'card'): number {
-  if (amountInDollars <= 0) return 0;
+  if (!Number.isFinite(amountInDollars) || amountInDollars <= 0) return 0;
+  const amountCents = toCents(amountInDollars, 'amountInDollars');
   if (rail === 'ach') {
-    const rawFee = amountInDollars * 0.008;
-    return Math.min(Math.round(rawFee * 100) / 100, 5.00);
+    const feeCents = Math.min(Math.round(amountCents * 0.008), 500);
+    return fromCents(feeCents);
   }
   // Standard card: 2.9% + $0.30
-  const fee = (amountInDollars * 0.029) + 0.30;
-  return Math.round(fee * 100) / 100;
+  const feeCents = Math.round(amountCents * 0.029) + 30;
+  return fromCents(feeCents);
 }
 
 /**
@@ -61,15 +64,18 @@ export function verifyStripeSignature(
 
   const elements = signatureHeader.split(',');
   let timestamp = '';
-  let signature = '';
+  const signatures: string[] = [];
 
   for (const element of elements) {
-    const [key, val] = element.trim().split('=');
+    const eqIdx = element.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = element.slice(0, eqIdx).trim();
+    const val = element.slice(eqIdx + 1).trim();
     if (key === 't') timestamp = val;
-    if (key === 'v1') signature = val;
+    if (key === 'v1' && val) signatures.push(val);
   }
 
-  if (!timestamp || !signature) return false;
+  if (!timestamp || signatures.length === 0) return false;
 
   const currentTime = Math.floor(Date.now() / 1000);
   const eventTime = parseInt(timestamp, 10);
@@ -79,11 +85,17 @@ export function verifyStripeSignature(
 
   const signedPayload = `${timestamp}.${payload}`;
   const hmac = crypto.createHmac('sha256', webhookSecret).update(signedPayload, 'utf8').digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(hmac, 'utf8'), Buffer.from(signature, 'utf8'));
+  const hmacBuf = Buffer.from(hmac, 'utf8');
+  return signatures.some((sig) => {
+    const sigBuf = Buffer.from(sig, 'utf8');
+    return hmacBuf.length === sigBuf.length && crypto.timingSafeEqual(hmacBuf, sigBuf);
+  });
 }
 
 /**
  * Atomically processes a completed Stripe checkout session and posts split ledger entries.
+ * Enforces payment_status === 'paid', currency === 'usd', exact integer-cent match,
+ * legal invoice status transition, and atomic updateMany replay guard.
  * @param eventId Unique Stripe event ID for idempotency deduplication.
  * @param session Parsed session payload.
  * @returns Settlement breakdown.
@@ -98,6 +110,15 @@ export async function processStripeCheckoutCompleted(
   if (!invoiceId || !companyId) {
     throw new Error('Stripe session metadata missing required invoiceId or companyId');
   }
+  if (session.payment_status !== 'paid') {
+    throw new Error(`Stripe session ${session.id} is not paid.`);
+  }
+  if (typeof session.currency !== 'string' || session.currency.toLowerCase() !== 'usd') {
+    throw new Error(`Stripe session ${session.id} uses unsupported currency.`);
+  }
+  if (typeof session.amount_total !== 'number' || !Number.isSafeInteger(session.amount_total) || session.amount_total <= 0) {
+    throw new Error(`Stripe session ${session.id} has invalid amount_total.`);
+  }
 
   const invoice = await prisma.invoice.findFirst({
     where: { id: invoiceId, companyId },
@@ -107,8 +128,8 @@ export async function processStripeCheckoutCompleted(
     throw new Error(`Invoice ${invoiceId} for company ${companyId} not found`);
   }
 
-  // Idempotency: If invoice is already PAID, return cleanly without duplicate entries
-  if (invoice.status === 'PAID') {
+  const currentStatus = invoice.status as InvoiceStatus;
+  if (currentStatus === 'PAID') {
     logInfo('Invoice already settled; skipping duplicate event', { invoiceId, eventId });
     return {
       invoiceId,
@@ -120,22 +141,39 @@ export async function processStripeCheckoutCompleted(
     };
   }
 
-  const grossAmount = session.amount_total / 100;
-  const rail = session.metadata?.paymentMethodType || 'card';
+  if (!isValidStatusTransition(currentStatus, 'PAID')) {
+    throw new Error(`Cannot settle invoice ${invoiceId}: invalid transition from ${currentStatus} to PAID.`);
+  }
+
+  const expectedCents = toCents(invoice.totalAmount, 'invoice.totalAmount');
+  if (session.amount_total !== expectedCents) {
+    throw new Error(`Stripe session amount mismatch for invoice ${invoiceId}.`);
+  }
+
+  const grossAmount = fromCents(session.amount_total);
+  const rail = session.metadata?.paymentMethodType === 'ach' ? 'ach' : 'card';
   const merchantFee = calculateStripeFee(grossAmount, rail);
-  const netDeposit = Math.round((grossAmount - merchantFee) * 100) / 100;
+  const netDeposit = fromCents(session.amount_total - toCents(merchantFee, 'merchantFee'));
 
   try {
-    await prisma.$transaction(async (tx) => {
-      // 1. Mark invoice as paid
-      await tx.invoice.update({
-        where: { id: invoiceId },
+    const settled = await prisma.$transaction(async (tx) => {
+      // 1. Atomic conditional claim prevents concurrent replay/double-processing
+      const claim = await tx.invoice.updateMany({
+        where: {
+          id: invoiceId,
+          companyId,
+          status: { in: ['SENT', 'VIEWED', 'OVERDUE', 'PARTIALLY_PAID'] },
+        },
         data: {
           status: 'PAID',
           amountPaid: grossAmount,
           stripePaymentId: session.payment_intent || session.id,
         },
       });
+
+      if (claim.count !== 1) {
+        return false;
+      }
 
       // 2. Post merchant processing fee as Schedule C Line 10 operating expense
       await tx.generalExpense.create({
@@ -151,7 +189,21 @@ export async function processStripeCheckoutCompleted(
           notes: `Auto-recorded by Stripe webhook event ${eventId}`,
         },
       });
+
+      return true;
     });
+
+    if (!settled) {
+      logInfo('Invoice already claimed by concurrent webhook; skipping duplicate fee entry', { invoiceId, eventId });
+      return {
+        invoiceId,
+        invoiceNumber: invoice.invoiceNumber,
+        grossAmount: invoice.totalAmount,
+        merchantFee: 0,
+        netDeposit: invoice.totalAmount,
+        isDuplicate: true,
+      };
+    }
 
     // 3. Immutable audit trail
     await recordAuditLog({

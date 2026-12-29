@@ -25,8 +25,10 @@ describe('bankParserService', () => {
       expect(normalizeDate('05-02-2026')).toBe('2026-05-02');
     });
 
-    it('should return null on invalid input', () => {
+    it('should return null on invalid or impossible calendar dates', () => {
       expect(normalizeDate('not-a-date')).toBeNull();
+      expect(normalizeDate('2026-02-31')).toBeNull();
+      expect(normalizeDate('13/45/2026')).toBeNull();
       expect(normalizeDate('')).toBeNull();
     });
   });
@@ -44,8 +46,10 @@ describe('bankParserService', () => {
       expect(parseCurrencyAmount('75.25-')).toEqual({ amount: 75.25, isNegative: true });
     });
 
-    it('should return null for non-numeric input', () => {
+    it('should return null for non-numeric or non-finite input', () => {
       expect(parseCurrencyAmount('N/A')).toBeNull();
+      expect(parseCurrencyAmount('Infinity')).toBeNull();
+      expect(parseCurrencyAmount('NaN')).toBeNull();
       expect(parseCurrencyAmount('')).toBeNull();
     });
   });

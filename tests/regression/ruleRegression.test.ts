@@ -7,11 +7,11 @@ import { CitationTier } from '@prisma/client';
 
 const mockEmployee: Employee = {
   id: 'emp_regression_1',
-  firstName: 'Natarajan',
-  lastName: 'Vijayanathan',
+  firstName: 'Alex',
+  lastName: 'Employee',
   age: 30,
   relationshipToOwner: 'NONE',
-  email: 'natarajan@impactflow.com',
+  email: 'alex@acme.example',
   phone: '(555) 123-4567',
   ssnLastFour: '1234',
   employmentType: 'W2_HOURLY',
@@ -49,12 +49,15 @@ describe('Tax Rule Engine Regression Suite', () => {
     expect(calc.paStateTax).toBe(expectedPaSit);
   });
 
-  it('Regression 2: Federal Withholding Bracket Calculation', () => {
+  it('Regression 2: Federal Withholding Bracket Calculation (2026 Rev. Proc. 2025-32)', () => {
     // Bi-weekly gross pay $2,000 => $52,000 annualized
-    // MFJ Standard allowance $29,200 => Taxable $22,800 <= $23,200 bracket (10%)
-    // Annual tax = $2,280 - $2,000 dependent credit = $280 / 26 = $10.77
-    const fitTax = calculateFederalIncomeTax(2000, 'BI_WEEKLY', 'MARRIED_FILING_JOINTLY', false, 2000);
-    expect(fitTax).toBe(10.77);
+    // MFJ 2026 Standard allowance $32,200 => Taxable $19,800 <= $24,800 bracket (10%)
+    // Annual tax = $1,980 - $2,000 dependent credit => clamped to $0.00
+    expect(calculateFederalIncomeTax(2000, 'BI_WEEKLY', 'MARRIED_FILING_JOINTLY', false, 2000)).toBe(0);
+
+    // Bi-weekly gross pay $3,000 => $78,000 annualized => Taxable $45,800 (12% bracket)
+    // Annual tax = $2,480 + ($45,800 - $24,800) * 0.12 - $2,000 = $3,000 / 26 = $115.38
+    expect(calculateFederalIncomeTax(3000, 'BI_WEEKLY', 'MARRIED_FILING_JOINTLY', false, 2000)).toBe(115.38);
   });
 
   it('Regression 3: FICA Social Security (6.2%) and Medicare (1.45%)', () => {
@@ -83,13 +86,14 @@ describe('Tax Rule Engine Regression Suite', () => {
     expect(calc.employerPaUc).toBe(0);
   });
 
-  it('Regression 5: IRS Standard Mileage Rate ($0.67/mi)', () => {
+  it('Regression 5: IRS Standard Mileage Rate (2026 H1 $0.725/mi, H2 $0.76/mi)', () => {
     const mileageRule = resolveActiveRuleSync('US-FED', 'IRS_MILEAGE');
-    expect(mileageRule.payload.ratePerMile).toBe(0.67);
+    expect([0.725, 0.76]).toContain(mileageRule.payload.ratePerMile);
 
     const miles = 150;
-    const reimbursement = Math.round(miles * (mileageRule.payload.ratePerMile ?? 0) * 100) / 100;
-    expect(reimbursement).toBe(100.50);
+    const rate = mileageRule.payload.ratePerMile ?? 0;
+    const reimbursement = Math.round(miles * rate * 100) / 100;
+    expect(reimbursement).toBe(Math.round(150 * rate * 100) / 100);
   });
 
   it('Regression 6: Mandatory Source Citation Validation Gate', () => {

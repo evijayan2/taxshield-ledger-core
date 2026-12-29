@@ -1,4 +1,7 @@
 import { sha256Hex } from '../../lib/isomorphicCrypto';
+import { neutralizeCsvFormula } from '../../lib/csv';
+import { requireStrictIsoDate } from '../../lib/dateUtils';
+import { validateTIN } from '../../lib/tinFormatting';
 import type { Company, Employee, PayStub, PayrollRun } from '../../types';
 
 export type UploadPortalKey =
@@ -113,7 +116,8 @@ export const SUPPORTED_UPLOAD_PORTALS: UploadPortalOption[] = [
 ];
 
 function stripKeystoneUnsafeChars(value: string | undefined | null): string {
-  return String(value ?? '').replace(/[",]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = String(value ?? '').replace(/[",]/g, ' ').replace(/\s+/g, ' ').trim();
+  return neutralizeCsvFormula(cleaned);
 }
 
 function digitsOnly(value: string | undefined | null): string {
@@ -121,9 +125,7 @@ function digitsOnly(value: string | undefined | null): string {
 }
 
 function getYearAndQuarter(dateStr: string): { taxYear: string; quarter: string } {
-  const parsed = new Date(dateStr);
-  const year = Number.isNaN(parsed.getTime()) ? new Date().getUTCFullYear() : parsed.getUTCFullYear();
-  const month = Number.isNaN(parsed.getTime()) ? new Date().getUTCMonth() + 1 : parsed.getUTCMonth() + 1;
+  const { year, month } = requireStrictIsoDate(dateStr, 'payroll run date');
   return { taxYear: String(year), quarter: String(Math.ceil(month / 3)) };
 }
 
@@ -189,14 +191,11 @@ type ExportEmployeeLike = Employee & {
 
 function resolveEmployeeSsn(emp?: ExportEmployeeLike): { ssn: string; isFullSsn: boolean } {
   const fullSsn = digitsOnly(emp?.ssn);
-  if (fullSsn.length === 9) {
+  if (fullSsn.length === 9 && validateTIN(fullSsn, 'SSN')) {
     return { ssn: fullSsn, isFullSsn: true };
   }
-  const last4 = digitsOnly(emp?.ssnLastFour || emp?.ssnLast4).slice(-4);
-  if (last4.length === 4) {
-    return { ssn: `00000${last4}`, isFullSsn: false };
-  }
-  return { ssn: '', isFullSsn: false };
+  const label = [emp?.firstName, emp?.lastName].filter(Boolean).join(' ') || emp?.id || 'unknown employee';
+  throw new Error(`Valid full 9-digit SSN is required for tax upload export (${label}).`);
 }
 
 function resolveEmployeeResidence(emp?: ExportEmployeeLike) {
@@ -357,10 +356,9 @@ export function generateTaxUploadExport(input: GenerateUploadExportInput): Gener
   const resolvedEmps = payStubs.map((s) =>
     employees.find((e) => e.id === s.employeeId) as ExportEmployeeLike | undefined
   );
-  if (resolvedEmps.some((emp) => !resolveEmployeeSsn(emp).ssn)) {
-    warnings.push('One or more employees are missing SSN data; verify SSNs before portal upload.');
-  } else if (resolvedEmps.some((emp) => !resolveEmployeeSsn(emp).isFullSsn)) {
-    warnings.push('One or more employees only have last-4 SSN available; verify full 9-digit SSNs before portal upload.');
+  // Fail loudly if any employee lacks a valid full 9-digit SSN
+  for (const emp of resolvedEmps) {
+    resolveEmployeeSsn(emp);
   }
   if (isKeystone && resolvedEmps.some((emp) => !resolveEmployeeResidence(emp).streetAddress)) {
     warnings.push('One or more employees are missing a street address; update Staff Profiles before Keystone upload.');

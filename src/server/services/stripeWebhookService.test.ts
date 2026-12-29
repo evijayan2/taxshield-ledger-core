@@ -67,6 +67,15 @@ describe('stripeWebhookService', () => {
       expect(verifyStripeSignature(payload, '', secret)).toBe(false);
       expect(verifyStripeSignature('', 't=123,v1=abc', secret)).toBe(false);
       expect(verifyStripeSignature(payload, 'malformed', secret)).toBe(false);
+      const now = Math.floor(Date.now() / 1000);
+      expect(verifyStripeSignature(payload, `t=${now},v1=deadbeef`, secret)).toBe(false);
+    });
+
+    it('accepts a valid v1 signature when multiple v1 entries are present (secret rotation)', () => {
+      const now = Math.floor(Date.now() / 1000);
+      const validSig = crypto.createHmac('sha256', secret).update(`${now}.${payload}`, 'utf8').digest('hex');
+      const header = `t=${now},v1=${validSig},v1=0000000000000000000000000000000000000000000000000000000000000000`;
+      expect(verifyStripeSignature(payload, header, secret)).toBe(true);
     });
   });
 });

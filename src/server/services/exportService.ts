@@ -1,16 +1,5 @@
 import { GeneralExpense, MileageLog, PayStub } from '../../types';
-
-/**
- * Format string field safely for CSV export.
- *
- * @param val - Raw value to sanitize
- * @returns Escaped CSV field
- */
-function escapeCsv(val: unknown): string {
-  if (val === null || val === undefined) return '""';
-  const str = String(val).replace(/"/g, '""');
-  return `"${str}"`;
-}
+import { escapeCsvCell as escapeCsv } from '../../lib/csv';
 
 /**
  * Generate Schedule C General Expenses CSV export.

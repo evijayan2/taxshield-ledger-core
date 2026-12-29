@@ -161,4 +161,26 @@ describe('Receipt OCR Extraction Engine (ocrService)', () => {
     expect(result.suggestedScheduleCLine.value).toContain('Line 18');
     expect(result.notes).toContain('return/refund');
   });
+
+  it('should reject http, https, file, and local path fileUrl values (SSRF/LFR protection)', async () => {
+    await expect(
+      processReceiptScan({ fileUrl: 'http://169.254.169.254/latest/meta-data/', fileName: 'r.png' })
+    ).rejects.toThrow(/data:image/);
+    await expect(
+      processReceiptScan({ fileUrl: 'https://example.com/receipt.png', fileName: 'r.png' })
+    ).rejects.toThrow(/data:image/);
+    await expect(
+      processReceiptScan({ fileUrl: 'file:///etc/passwd', fileName: 'r.png' })
+    ).rejects.toThrow(/data:image/);
+    await expect(
+      processReceiptScan({ fileUrl: '/etc/passwd', fileName: 'r.png' })
+    ).rejects.toThrow(/data:image/);
+  });
+
+  it('should reject data:image URI with mismatched magic bytes', async () => {
+    const fakePng = Buffer.from('not really a png file').toString('base64');
+    await expect(
+      processReceiptScan({ fileUrl: `data:image/png;base64,${fakePng}`, fileName: 'fake.png' })
+    ).rejects.toThrow(/magic|match/i);
+  });
 });

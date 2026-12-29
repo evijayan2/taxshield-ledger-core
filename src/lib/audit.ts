@@ -12,19 +12,24 @@ export interface AuditParams {
   reason?: string;
 }
 
-const SENSITIVE_KEY_PATTERN = /^(ssn|tin|accountnumber|routingnumber|password|passwordhash|secret|token|accesstoken|refreshtoken)$/i;
+const SENSITIVE_KEY_PATTERN = /^(ssn|ssnlastfour|ssnlast4|ssnencrypted|tin|tinplain|tinencrypted|ein|routing|routingnumber|account|accountnumber|bankaccount|bankaccountmasked|password|passwordhash|secret|secretkey|encryptionkey|mercuryapikey|apikey|token|rawtoken|tokenhash|accesstoken|refreshtoken|reseturl|inviteurl|cookie|setcookie|authorization|certifiedsignature|email|owneremail|phone|address|streetaddress|ipaddress|dob|achtraceref|filecontent|filecontentencrypted)$/i;
 
 /**
  * Recursively redacts sensitive PII and credential keys from audit state payloads.
  * @param obj Unknown state payload to scrub.
  * @returns Cleaned state object with sensitive values masked.
  */
-export function sanitizeAuditPayload(obj: unknown): unknown {
+export function sanitizeAuditPayload(obj: unknown, seen = new WeakSet<object>()): unknown {
   if (obj === null || obj === undefined || typeof obj !== 'object') {
     return obj;
   }
+  if (seen.has(obj)) {
+    return '[Circular]';
+  }
+  seen.add(obj);
+
   if (Array.isArray(obj)) {
-    return obj.map(item => sanitizeAuditPayload(item));
+    return obj.map(item => sanitizeAuditPayload(item, seen));
   }
 
   const record = obj as Record<string, unknown>;
@@ -34,7 +39,7 @@ export function sanitizeAuditPayload(obj: unknown): unknown {
     if (SENSITIVE_KEY_PATTERN.test(key)) {
       sanitized[key] = '••••';
     } else if (typeof val === 'object' && val !== null) {
-      sanitized[key] = sanitizeAuditPayload(val);
+      sanitized[key] = sanitizeAuditPayload(val, seen);
     } else {
       sanitized[key] = val;
     }
@@ -73,8 +78,13 @@ export async function recordAuditLog(params: AuditParams): Promise<void> {
       action: params.action,
     });
   } catch (error) {
-    logError('Failed to write audit log entry', error, { params });
-    // In production audit trail is critical, rethrow to prevent un-audited state mutation
-    throw new Error(`Audit log entry failed for ${params.entityType}:${params.entityId}: ${error instanceof Error ? error.message : String(error)}`);
+    logError('Failed to write audit log entry', error, {
+      entityType: params.entityType,
+      entityId: params.entityId,
+      action: params.action,
+      companyId: params.companyId,
+    });
+    // In production audit trail is critical, rethrow without leaking raw DB error text
+    throw new Error(`Audit log entry failed for ${params.entityType}:${params.entityId}`);
   }
 }

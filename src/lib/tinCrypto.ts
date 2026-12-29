@@ -4,9 +4,12 @@ const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12; // 96-bit IV recommended for GCM
 const TAG_LENGTH = 16; // 128-bit auth tag
 
-function getCryptoModule(): any {
-  if (typeof process !== 'undefined' && typeof (process as any).getBuiltinModule === 'function') {
-    return (process as any).getBuiltinModule('crypto');
+function getCryptoModule(): typeof crypto {
+  if (typeof process !== 'undefined') {
+    const procWithBuiltin = process as typeof process & { getBuiltinModule?: (id: string) => typeof crypto };
+    if (typeof procWithBuiltin.getBuiltinModule === 'function') {
+      return procWithBuiltin.getBuiltinModule('crypto');
+    }
   }
   return crypto;
 }
@@ -36,8 +39,11 @@ function resolveKey(explicitKey?: Buffer | string): Buffer {
     return rawKey;
   }
 
-  if (rawKey.length === 64) {
+  if (/^[0-9a-fA-F]{64}$/.test(rawKey)) {
     return Buffer.from(rawKey, 'hex');
+  }
+  if (rawKey.length === 64) {
+    throw new Error('TIN_ENCRYPTION_KEY of length 64 must be a valid 64-character hexadecimal string.');
   }
 
   const base64Buf = Buffer.from(rawKey, 'base64');
@@ -45,7 +51,7 @@ function resolveKey(explicitKey?: Buffer | string): Buffer {
     return base64Buf;
   }
 
-  // Derive SHA-256 hash if raw string provided
+  // Derive SHA-256 hash if raw passphrase provided
   return getCryptoModule().createHash('sha256').update(rawKey).digest();
 }
 

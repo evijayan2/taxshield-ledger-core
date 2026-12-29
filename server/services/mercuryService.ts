@@ -1,7 +1,14 @@
 /**
  * Mercury Bank API Service
- * Handles Mercury Sandbox & Production REST API integration for tax disbursements.
+ * Handles Mercury Sandbox & Production REST API integration for tax and salary disbursements.
  */
+
+import { createHash } from 'node:crypto';
+import { maskBankAccount, maskRoutingNumber } from '../../src/lib/atRestCrypto';
+import { assertPositiveFinite } from '../../src/lib/money';
+import { logWarn, logError } from '../../src/lib/logger';
+
+const MAX_MERCURY_TRANSFER_DOLLARS = 10_000_000;
 
 export interface MercuryAccount {
   id: string;
@@ -42,6 +49,7 @@ export interface MercuryPaymentInput {
   recipientAccountType?: MercuryRecipientInput['accountType'];
   recipientName?: string;
   amount: number;
+  idempotencyKey?: string;
   paymentMethod?: 'ach' | 'wire';
   paymentReference?: string;
   txpAddenda?: string;
@@ -57,6 +65,24 @@ export interface MercuryPaymentResult {
   createdAt: string;
 }
 
+interface RawMercuryAccount {
+  id?: unknown;
+  name?: unknown;
+  nickname?: unknown;
+  accountNumber?: unknown;
+  routingNumber?: unknown;
+  availableBalance?: unknown;
+  balance?: unknown;
+}
+
+/**
+ * Derives a deterministic SHA-256 idempotency key from domain identifiers.
+ */
+export function deriveMercuryIdempotencyKey(...parts: Array<string | number>): string {
+  const joined = parts.map((p) => String(p).trim()).join(':');
+  return `tl_${createHash('sha256').update(joined, 'utf8').digest('hex').slice(0, 40)}`;
+}
+
 /**
  * Returns base URL for Mercury API based on environment.
  */
@@ -67,15 +93,41 @@ export function getMercuryBaseUrl(env: 'SANDBOX' | 'PRODUCTION' = 'SANDBOX'): st
 }
 
 /**
- * Checks whether an API key is a demo / test token.
+ * Checks whether an API key is a non-production demo / test token.
  */
 function isDemoKey(apiKey: string): boolean {
+  if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
+    return false;
+  }
   const clean = (apiKey || '').trim().toLowerCase();
   return ['test', 'demo', 'sandbox', 'mock', 'sbx_test'].includes(clean);
 }
 
+function requireValidIdempotencyKey(key: string | undefined): string {
+  const trimmed = typeof key === 'string' ? key.trim() : '';
+  if (trimmed.length < 8 || trimmed.length > 255) {
+    throw new Error('A deterministic idempotencyKey (8-255 characters) is required for Mercury transfers.');
+  }
+  return trimmed;
+}
+
+async function parseErrorStatusLog(response: Response, contextLabel: string): Promise<void> {
+  const rawBody = await response.text();
+  try {
+    const parsed = JSON.parse(rawBody) as { message?: unknown; errors?: { message?: unknown } };
+    const code = typeof parsed?.message === 'string' ? parsed.message.slice(0, 120) : undefined;
+    logWarn(contextLabel, { status: response.status, hasParsedBody: true, detailCode: code ? 'present' : 'absent' });
+  } catch (parseErr) {
+    logWarn(`${contextLabel} (non-JSON error body)`, {
+      status: response.status,
+      bodyLength: rawBody.length,
+      parseError: parseErr instanceof Error ? parseErr.message : 'unknown',
+    });
+  }
+}
+
 /**
- * Fetches available accounts from Mercury API.
+ * Fetches available accounts from Mercury API with account/routing numbers masked.
  */
 export async function fetchMercuryAccounts(
   apiKey: string,
@@ -91,15 +143,15 @@ export async function fetchMercuryAccounts(
       {
         id: 'sbx_acc_checking_01',
         name: 'Mercury Sandbox Checking (Demo)',
-        accountNumber: '****9876',
-        routingNumber: '123456789',
+        accountNumber: '••••9876',
+        routingNumber: '•••••6789',
         availableBalance: 50000.00,
       },
       {
         id: 'sbx_acc_treasury_02',
         name: 'Mercury Sandbox Treasury (Demo)',
-        accountNumber: '****5432',
-        routingNumber: '123456789',
+        accountNumber: '••••5432',
+        routingNumber: '•••••6789',
         availableBalance: 125000.00,
       },
     ];
@@ -108,6 +160,8 @@ export async function fetchMercuryAccounts(
   const baseUrl = getMercuryBaseUrl(env);
   const response = await fetch(`${baseUrl}/accounts`, {
     method: 'GET',
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
     headers: {
       'Authorization': `Bearer ${cleanKey}`,
       'Content-Type': 'application/json',
@@ -115,32 +169,33 @@ export async function fetchMercuryAccounts(
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    let parsedMsg = errorText;
-    try {
-      const parsed = JSON.parse(errorText);
-      if (parsed.errors?.message) parsedMsg = parsed.errors.message;
-    } catch {
-      // ignore
-    }
-
+    await parseErrorStatusLog(response, 'Mercury accounts request failed');
     if (response.status === 401) {
-      throw new Error(`Mercury Auth Error (401): ${parsedMsg}. Make sure to copy the full token string starting with 'secret-token:' from your Mercury Dashboard.`);
+      throw new Error('Mercury authentication failed (401). Verify the configured API token.');
     }
-
-    throw new Error(`Mercury API request failed (${response.status}): ${parsedMsg}`);
+    throw new Error(`Mercury API request failed (${response.status}).`);
   }
 
-  const data = await response.json();
-  const rawAccounts = data.accounts || data || [];
+  const data = (await response.json()) as { accounts?: RawMercuryAccount[] } | RawMercuryAccount[];
+  const rawAccounts = Array.isArray(data) ? data : (Array.isArray(data?.accounts) ? data.accounts : []);
 
-  return rawAccounts.map((acc: any) => ({
-    id: acc.id || acc.accountNumber || 'acc_mock',
-    name: acc.name || acc.nickname || 'Mercury Checking',
-    accountNumber: acc.accountNumber || '****1234',
-    routingNumber: acc.routingNumber || '123456789',
-    availableBalance: typeof acc.availableBalance === 'number' ? acc.availableBalance : (acc.balance || 0),
-  }));
+  return rawAccounts.map((acc, index) => {
+    const id = typeof acc.id === 'string' && acc.id.trim().length > 0 ? acc.id.trim() : '';
+    if (!id) {
+      throw new Error(`Mercury API returned an account without a valid id (index ${index}).`);
+    }
+    const rawBalance = typeof acc.availableBalance === 'number'
+      ? acc.availableBalance
+      : (typeof acc.balance === 'number' ? acc.balance : 0);
+
+    return {
+      id,
+      name: (typeof acc.name === 'string' && acc.name.trim()) || (typeof acc.nickname === 'string' && acc.nickname.trim()) || 'Mercury Account',
+      accountNumber: typeof acc.accountNumber === 'string' ? maskBankAccount(acc.accountNumber) : undefined,
+      routingNumber: typeof acc.routingNumber === 'string' ? maskRoutingNumber(acc.routingNumber) : undefined,
+      availableBalance: Number.isFinite(rawBalance) ? rawBalance : 0,
+    };
+  });
 }
 
 /**
@@ -151,7 +206,10 @@ export async function createMercuryRecipient(
   env: 'SANDBOX' | 'PRODUCTION' = 'SANDBOX',
   recipient: MercuryRecipientInput
 ): Promise<MercuryRecipientResult> {
-  const cleanKey = apiKey.trim();
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) {
+    throw new Error('Mercury API key is required.');
+  }
   const baseUrl = getMercuryBaseUrl(env);
 
   const rawType = (recipient.accountType || '').toLowerCase();
@@ -162,8 +220,6 @@ export async function createMercuryRecipient(
     electronicAccountType = 'personalChecking';
   } else if (rawType.includes('savings')) {
     electronicAccountType = 'businessSavings';
-  } else {
-    electronicAccountType = 'businessChecking';
   }
 
   const recipientAddr = recipient.address || {};
@@ -188,6 +244,8 @@ export async function createMercuryRecipient(
 
   const response = await fetch(`${baseUrl}/recipients`, {
     method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
     headers: {
       'Authorization': `Bearer ${cleanKey}`,
       'Content-Type': 'application/json',
@@ -196,14 +254,18 @@ export async function createMercuryRecipient(
   });
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Mercury Recipient Creation Failed (${response.status}): ${errText}`);
+    await parseErrorStatusLog(response, 'Mercury recipient creation failed');
+    throw new Error(`Mercury recipient creation failed (${response.status}).`);
   }
 
-  const data = await response.json();
+  const data = (await response.json()) as { id?: unknown; name?: unknown };
+  const id = typeof data.id === 'string' && data.id.trim().length > 0 ? data.id.trim() : '';
+  if (!id) {
+    throw new Error('Mercury recipient creation response missing required id.');
+  }
   return {
-    id: data.id || `rec_${Date.now()}`,
-    name: data.name || recipient.name,
+    id,
+    name: typeof data.name === 'string' && data.name.trim() ? data.name : recipient.name,
   };
 }
 
@@ -218,7 +280,7 @@ async function resolveAccountId(apiKey: string, env: 'SANDBOX' | 'PRODUCTION', a
   if (accounts.length === 0) {
     throw new Error('No Mercury checking accounts found for this API key.');
   }
-  const checkingAcc = accounts.find(a => {
+  const checkingAcc = accounts.find((a) => {
     const nameLower = (a.name || '').toLowerCase();
     return nameLower.includes('checking') || !nameLower.includes('savings');
   });
@@ -235,6 +297,8 @@ async function executeMercuryTransfer(
   defaultReference: string,
   successPrefix: string
 ): Promise<MercuryPaymentResult> {
+  const validatedAmount = assertPositiveFinite(payment.amount, 'payment.amount', MAX_MERCURY_TRANSFER_DOLLARS);
+  const idempotencyKey = requireValidIdempotencyKey(payment.idempotencyKey);
   const baseUrl = getMercuryBaseUrl(env);
   const targetAccountId = await resolveAccountId(cleanKey, env, payment.accountId);
 
@@ -254,73 +318,78 @@ async function executeMercuryTransfer(
     recipientId = recResult.id;
   }
 
-  const idempotencyKey = `tx_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const transferPayload = {
     recipientId,
-    amount: payment.amount,
+    amount: Math.round(validatedAmount * 100) / 100,
     paymentMethod: payment.paymentMethod || 'ach',
     paymentReference: payment.txpAddenda || payment.paymentReference || defaultReference,
     idempotencyKey,
   };
 
   const endpoints = [
-    `${baseUrl}/account/${targetAccountId}/send-money`,
-    `${baseUrl}/account/${targetAccountId}/transactions`,
+    `${baseUrl}/account/${encodeURIComponent(targetAccountId)}/send-money`,
+    `${baseUrl}/account/${encodeURIComponent(targetAccountId)}/transactions`,
   ];
 
-  let lastError = '';
   let response: Response | null = null;
+  let lastNetworkError = false;
 
   for (const endpoint of endpoints) {
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(20_000),
         headers: {
           'Authorization': `Bearer ${cleanKey}`,
           'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
         },
         body: JSON.stringify(transferPayload),
       });
 
       if (res.status === 404) {
-        lastError = await res.text();
+        logWarn('Mercury transfer endpoint returned 404; trying fallback endpoint', { status: 404 });
         continue;
       }
 
       response = res;
       break;
-    } catch (err: any) {
-      lastError = err.message;
+    } catch (err) {
+      lastNetworkError = true;
+      logError('Mercury transfer network error', err, { env });
     }
   }
 
   if (!response) {
-    throw new Error(`Mercury ACH Transfer Failed (404): ${lastError || 'Endpoint not found'}`);
+    if (lastNetworkError) {
+      throw new Error('Mercury ACH transfer failed due to a network error.');
+    }
+    throw new Error('Mercury ACH transfer failed (404): transfer endpoint unavailable.');
   }
 
   if (!response.ok) {
-    const errorBody = await response.text();
-    let errorMsg = errorBody;
-    try {
-      const parsed = JSON.parse(errorBody);
-      if (parsed.message || parsed.errors?.message) {
-        errorMsg = parsed.message || parsed.errors.message;
-      }
-    } catch {
-      // ignore
-    }
-    throw new Error(`Mercury ACH Transfer Failed (${response.status}): ${errorMsg}`);
+    await parseErrorStatusLog(response, 'Mercury ACH transfer failed');
+    throw new Error(`Mercury ACH transfer failed (${response.status}).`);
   }
 
-  const data = await response.json();
+  const data = (await response.json()) as { id?: unknown; status?: unknown; amount?: unknown; createdAt?: unknown };
+  const transferId = typeof data.id === 'string' && data.id.trim().length > 0 ? data.id.trim() : '';
+  if (!transferId) {
+    throw new Error('Mercury ACH transfer response missing required transfer id.');
+  }
+  const confirmedAmount = typeof data.amount === 'number' && Number.isFinite(data.amount)
+    ? data.amount
+    : transferPayload.amount;
+
   return {
     success: true,
-    transferId: data.id || `tr_${Date.now()}`,
-    status: data.status || 'SENT',
-    amount: data.amount || payment.amount,
+    transferId,
+    status: typeof data.status === 'string' && data.status.trim() ? data.status : 'SENT',
+    amount: confirmedAmount,
     txpAddenda: payment.txpAddenda,
-    message: `${successPrefix} Transfer ID: ${data.id || 'tr_created'}`,
-    createdAt: data.createdAt || new Date().toISOString(),
+    message: `${successPrefix} Transfer ID: ${transferId}`,
+    createdAt: typeof data.createdAt === 'string' && data.createdAt.trim() ? data.createdAt : new Date().toISOString(),
   };
 }
 
@@ -336,17 +405,16 @@ export async function disburseMercuryTaxPayment(
   if (!cleanKey) {
     throw new Error('Mercury API key is required.');
   }
-  if (payment.amount <= 0) {
-    throw new Error('Payment amount must be greater than zero.');
-  }
+  assertPositiveFinite(payment.amount, 'payment.amount', MAX_MERCURY_TRANSFER_DOLLARS);
+  const idempotencyKey = requireValidIdempotencyKey(payment.idempotencyKey);
 
   if (env === 'SANDBOX' && isDemoKey(cleanKey)) {
-    const mockId = `tr_sbx_${Date.now()}`;
+    const mockId = `tr_sbx_${idempotencyKey.slice(0, 16)}`;
     return {
       success: true,
       transferId: mockId,
       status: 'SENT_SANDBOX_DEMO',
-      amount: payment.amount,
+      amount: Math.round(payment.amount * 100) / 100,
       txpAddenda: payment.txpAddenda,
       message: `Demo Mercury ACH tax payment simulated successfully (${mockId}).`,
       createdAt: new Date().toISOString(),
@@ -356,7 +424,7 @@ export async function disburseMercuryTaxPayment(
   return executeMercuryTransfer(
     cleanKey,
     env,
-    payment,
+    { ...payment, idempotencyKey },
     'Tax Remittance',
     'Tax payment successfully transmitted to Mercury API.'
   );
@@ -374,17 +442,16 @@ export async function disburseMercurySalaryPayment(
   if (!cleanKey) {
     throw new Error('Mercury API key is required.');
   }
-  if (payment.amount <= 0) {
-    throw new Error('Salary payment amount must be greater than zero.');
-  }
+  assertPositiveFinite(payment.amount, 'payment.amount', MAX_MERCURY_TRANSFER_DOLLARS);
+  const idempotencyKey = requireValidIdempotencyKey(payment.idempotencyKey);
 
   if (env === 'SANDBOX' && isDemoKey(cleanKey)) {
-    const mockId = `tr_sal_sbx_${Date.now()}`;
+    const mockId = `tr_sal_sbx_${idempotencyKey.slice(0, 16)}`;
     return {
       success: true,
       transferId: mockId,
       status: 'SENT_SANDBOX_DEMO',
-      amount: payment.amount,
+      amount: Math.round(payment.amount * 100) / 100,
       message: `Demo Mercury ACH salary payment simulated successfully (${mockId}).`,
       createdAt: new Date().toISOString(),
     };
@@ -395,6 +462,7 @@ export async function disburseMercurySalaryPayment(
     env,
     {
       ...payment,
+      idempotencyKey,
       recipientAccountType: payment.recipientAccountType || 'personalChecking',
     },
     'Payroll Salary',

@@ -1,7 +1,9 @@
 import { prisma } from '../../lib/prisma';
 import { recordAuditLog } from '../../lib/audit';
 import { logInfo, logError } from '../../lib/logger';
-import type { Invoice, InvoiceStatus, Customer, InvoiceLineItem } from '../../commercialTypes';
+import { addDaysUtc, requireStrictIsoDate } from '../../lib/dateUtils';
+import { toCents, fromCents } from '../../lib/money';
+import type { Invoice, InvoiceStatus, InvoiceLineItem } from '../../commercialTypes';
 
 export type { InvoiceStatus };
 
@@ -31,16 +33,14 @@ export interface InvoiceFilters {
 }
 
 /**
- * Calculates due date based on issue date and payment terms.
- * @param issueDate ISO date string YYYY-MM-DD.
+ * Calculates due date based on strict ISO issue date and payment terms using UTC math (no timezone drift).
+ * @param issueDate Strict ISO date string YYYY-MM-DD.
  * @param terms Selected payment terms.
  * @returns Computed due date string YYYY-MM-DD.
  */
 export function calculateDueDate(issueDate: string, terms: PaymentTerms): string {
-  const date = new Date(issueDate);
   const daysToAdd = terms === 'NET_15' ? 15 : terms === 'NET_30' ? 30 : terms === 'NET_60' ? 60 : 0;
-  date.setDate(date.getDate() + daysToAdd);
-  return date.toISOString().split('T')[0];
+  return addDaysUtc(issueDate, daysToAdd);
 }
 
 /**
@@ -60,21 +60,49 @@ export function isValidStatusTransition(current: InvoiceStatus, next: InvoiceSta
   return false;
 }
 
+type PrismaTx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
 /**
- * Allocates a gapless sequential invoice number for a company.
- * @param companyId Target company UUID.
- * @param year Optional 4-digit fiscal year prefix.
- * @returns Formatted sequence string (e.g. "INV-2026-001").
+ * Allocates the next sequential invoice number for a company and fiscal year inside a transaction.
+ * Uses the highest existing sequence suffix rather than row count to avoid gaps/collisions after deletes.
  */
-export async function allocateInvoiceNumber(companyId: string, year: string = new Date().getFullYear().toString()): Promise<string> {
-  // Query existing highest count as fallback or sequence increment
-  const count = await prisma.invoice.count({ where: { companyId } });
-  const nextNum = count + 1;
-  return `INV-${year}-${String(nextNum).padStart(3, '0')}`;
+async function allocateNextInvoiceNumberTx(tx: PrismaTx, companyId: string, year: string): Promise<string> {
+  const prefix = `INV-${year}-`;
+  const latest = await tx.invoice.findFirst({
+    where: {
+      companyId,
+      invoiceNumber: { startsWith: prefix },
+    },
+    orderBy: { invoiceNumber: 'desc' },
+    select: { invoiceNumber: true },
+  });
+
+  let nextNum = 1;
+  if (latest?.invoiceNumber) {
+    const suffix = latest.invoiceNumber.slice(prefix.length);
+    const parsed = Number.parseInt(suffix, 10);
+    if (Number.isInteger(parsed) && parsed >= 1) {
+      nextNum = parsed + 1;
+    }
+  }
+  return `${prefix}${String(nextNum).padStart(3, '0')}`;
 }
 
 /**
- * Creates a new itemized commercial invoice.
+ * Allocates a sequential invoice number for a company and fiscal year.
+ * @param companyId Target company UUID.
+ * @param year Optional 4-digit fiscal year prefix (defaults to current UTC year).
+ * @returns Formatted sequence string (e.g. "INV-2026-001").
+ */
+export async function allocateInvoiceNumber(
+  companyId: string,
+  year: string = String(new Date().getUTCFullYear())
+): Promise<string> {
+  return prisma.$transaction((tx) => allocateNextInvoiceNumberTx(tx, companyId, year));
+}
+
+/**
+ * Creates a new itemized commercial invoice with integer-cent math and atomic invoice number allocation.
  * @param companyId Scoped company UUID.
  * @param actorId Authenticated user ID.
  * @param input Invoice payload.
@@ -89,60 +117,107 @@ export async function createInvoice(
     throw new Error('Invoice must contain at least one line item');
   }
 
+  const issueParts = requireStrictIsoDate(input.issueDate, 'issueDate');
+  if (input.dueDate) {
+    requireStrictIsoDate(input.dueDate, 'dueDate');
+  }
   const computedDueDate = input.dueDate || calculateDueDate(input.issueDate, input.paymentTerms);
-  const invoiceNumber = await allocateInvoiceNumber(companyId);
+  const fiscalYear = String(issueParts.year);
 
-  const subtotal = input.lineItems.reduce((acc, item) => acc + (item.quantity * item.unitPrice), 0);
-  const taxAmount = input.taxAmount || 0;
-  const totalAmount = subtotal + taxAmount;
+  let subtotalCents = 0;
+  const computedLineItems = input.lineItems.map((item, idx) => {
+    if (typeof item.quantity !== 'number' || !Number.isFinite(item.quantity) || item.quantity <= 0) {
+      throw new Error(`Invalid line item quantity at index ${idx}.`);
+    }
+    if (typeof item.unitPrice !== 'number' || !Number.isFinite(item.unitPrice) || item.unitPrice < 0) {
+      throw new Error(`Invalid line item unitPrice at index ${idx}.`);
+    }
+    const unitPriceCents = toCents(item.unitPrice, `lineItems[${idx}].unitPrice`);
+    const amountCents = Math.round(item.quantity * unitPriceCents);
+    if (!Number.isSafeInteger(amountCents)) {
+      throw new Error(`Line item amount overflow at index ${idx}.`);
+    }
+    subtotalCents += amountCents;
+    return {
+      description: String(item.description || '').trim(),
+      quantity: item.quantity,
+      unitPrice: fromCents(unitPriceCents),
+      amount: fromCents(amountCents),
+    };
+  });
 
-  try {
-    const created = await prisma.$transaction(async (tx) => {
-      const inv = await tx.invoice.create({
-        data: {
-          companyId,
-          customerId: input.customerId,
-          taxYearId: input.taxYearId,
-          invoiceNumber,
-          issueDate: input.issueDate,
-          dueDate: computedDueDate,
-          status: 'DRAFT',
-          subtotal,
-          taxAmount,
-          totalAmount,
-          amountPaid: 0,
-          notes: input.notes || null,
-          lineItems: {
-            create: input.lineItems.map((item) => ({
-              description: item.description,
-              quantity: item.quantity,
-              unitPrice: item.unitPrice,
-              amount: item.quantity * item.unitPrice,
-            })),
+  const taxAmountCents = input.taxAmount !== undefined ? toCents(input.taxAmount, 'taxAmount') : 0;
+  if (taxAmountCents < 0) {
+    throw new Error('Invalid taxAmount: cannot be negative.');
+  }
+  const totalAmountCents = subtotalCents + taxAmountCents;
+  if (!Number.isSafeInteger(totalAmountCents)) {
+    throw new Error('Invoice total overflow.');
+  }
+
+  const subtotal = fromCents(subtotalCents);
+  const taxAmount = fromCents(taxAmountCents);
+  const totalAmount = fromCents(totalAmountCents);
+
+  const MAX_RETRIES = 5;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const created = await prisma.$transaction(async (tx) => {
+        const invoiceNumber = await allocateNextInvoiceNumberTx(tx, companyId, fiscalYear);
+        return tx.invoice.create({
+          data: {
+            companyId,
+            customerId: input.customerId,
+            taxYearId: input.taxYearId,
+            invoiceNumber,
+            issueDate: input.issueDate,
+            dueDate: computedDueDate,
+            status: 'DRAFT',
+            subtotal,
+            taxAmount,
+            totalAmount,
+            amountPaid: 0,
+            notes: input.notes || null,
+            lineItems: {
+              create: computedLineItems,
+            },
           },
-        },
-        include: { lineItems: true, customer: true },
+          include: { lineItems: true, customer: true },
+        });
       });
 
-      return inv;
-    });
+      await recordAuditLog({
+        companyId,
+        entityType: 'INVOICE',
+        entityId: created.id,
+        action: 'CREATE',
+        actorId,
+        newState: { invoiceNumber: created.invoiceNumber, totalAmount: created.totalAmount, status: created.status },
+        reason: 'Created new customer invoice',
+      });
 
-    await recordAuditLog({
-      companyId,
-      entityType: 'INVOICE',
-      entityId: created.id,
-      action: 'CREATE',
-      actorId,
-      newState: { invoiceNumber: created.invoiceNumber, totalAmount: created.totalAmount, status: created.status },
-      reason: 'Created new customer invoice',
-    });
-
-    logInfo('Invoice created successfully', { companyId, invoiceId: created.id, invoiceNumber });
-    return mapInvoiceRecord(created);
-  } catch (error) {
-    logError('Failed to create invoice', error, { companyId, input });
-    throw error;
+      logInfo('Invoice created successfully', { companyId, invoiceId: created.id, invoiceNumber: created.invoiceNumber });
+      return mapInvoiceRecord(created);
+    } catch (error: unknown) {
+      lastError = error;
+      const errCode = (error as { code?: string } | null)?.code;
+      if (errCode === 'P2002' && attempt < MAX_RETRIES) {
+        continue;
+      }
+      logError('Failed to create invoice', error, {
+        companyId,
+        lineItemCount: input.lineItems.length,
+        paymentTerms: input.paymentTerms,
+        issueDate: input.issueDate,
+        attempt,
+      });
+      throw error;
+    }
   }
+
+  throw lastError instanceof Error ? lastError : new Error('Failed to allocate unique invoice number.');
 }
 
 /**

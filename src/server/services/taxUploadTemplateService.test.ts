@@ -49,10 +49,10 @@ describe('taxUploadTemplateService', () => {
       template,
       company: {
         id: 'comp-1',
-        name: 'ImpactFlow, "Labs" LLC',
-        ein: '42-4656601',
-        stateTaxId: '20443336',
-        address: '542 Prizer Ct',
+        name: 'Acme, "Labs" LLC',
+        ein: '12-3456789',
+        stateTaxId: '00000000',
+        address: '100 Main St',
         city: 'Downingtown',
         state: 'PA',
         zip: '19335',
@@ -82,31 +82,42 @@ describe('taxUploadTemplateService', () => {
           localIncomeTax: 40,
           totalEmployeeTaxes: 868.8,
           netPay: 3131.2,
-          employerFicaTax: 306,
-          employerFutaTax: 24,
-          employerSutaTax: 147.6,
-          reimbursementAmount: 0,
-          totalCheckAmount: 3131.2,
+          employerSocialSecurity: 248,
+          employerMedicare: 58,
+          employerFuta: 24,
+          employerStateUnemployment: 147.6,
+          mileageReimbursement: 0,
+          travelExpensesReimbursement: 0,
+          totalReimbursements: 0,
+          totalEmployerTaxes: 477.6,
+          totalCompanyCost: 4477.6,
+          disbursementMethod: 'ACH',
+          disbursementStatus: 'PAID',
           createdAt: '2026-11-20T00:00:00Z',
         },
       ],
       employees: [
         {
           id: 'emp-1',
-          firstName: 'Vijayanathan',
-          lastName: 'Elangovan',
-          email: 'tovijayan@gmail.com',
-          ssnLast4: '1234',
-          payType: 'W2_SALARY',
-          hourlyRate: 50,
-          annualSalary: 104000,
+          firstName: 'Jordan',
+          lastName: 'Owner',
+          email: 'jordan@acme.example',
+          phone: '',
+          ssn: '123-45-1234',
+          ssnLastFour: '1234',
+          employmentType: 'W2_SALARY',
+          payRate: 50,
           state: 'PA',
+          localTaxJurisdictionCode: '150302',
           residentPsdCode: '150302',
-          filingStatus: 'SINGLE',
-          w4Allowances: 0,
-          additionalWithholding: 0,
+          w4FilingStatus: 'SINGLE',
+          w4MultipleJobs: false,
+          w4DependentCredit: 0,
+          w4OtherIncome: 0,
+          w4Deductions: 0,
+          w4ExtraWithholding: 0,
           isActive: true,
-        },
+        } as any,
       ],
     });
 
@@ -114,7 +125,7 @@ describe('taxUploadTemplateService', () => {
     expect(result.rowCount).toBe(2);
     expect(result.content).not.toContain('"');
     const lines = result.content.split('\r\n');
-    expect(lines[1]).toBe('2026,4,ImpactFlow Labs LLC,Vijayanathan,Elangovan,150302,4000.00,40.00');
+    expect(lines[1]).toBe('2026,4,Acme Labs LLC,Jordan,Owner,150302,4000.00,40.00');
   });
 
   it('generates Keystone E-record EIT CSV with 11-column employee rows matching Keystone spec', () => {
@@ -135,10 +146,10 @@ describe('taxUploadTemplateService', () => {
       template,
       company: {
         id: 'comp-1',
-        name: 'ImpactFlow Labs LLC',
-        ein: '42-4656601',
+        name: 'Acme Labs LLC',
+        ein: '12-3456789',
         stateTaxId: '00000000',
-        address: '542 Prizer Ct',
+        address: '100 Main St',
         city: 'Downingtown',
         state: 'PA',
         zip: '19335',
@@ -168,45 +179,56 @@ describe('taxUploadTemplateService', () => {
           localIncomeTax: 9,
           totalEmployeeTaxes: 94.76,
           netPay: 705.24,
-          employerFicaTax: 61.2,
-          employerFutaTax: 4.8,
-          employerSutaTax: 29.52,
-          reimbursementAmount: 0,
-          totalCheckAmount: 705.24,
+          employerSocialSecurity: 49.6,
+          employerMedicare: 11.6,
+          employerFuta: 4.8,
+          employerStateUnemployment: 29.52,
+          mileageReimbursement: 0,
+          travelExpensesReimbursement: 0,
+          totalReimbursements: 0,
+          totalEmployerTaxes: 95.52,
+          totalCompanyCost: 895.52,
+          disbursementMethod: 'ACH',
+          disbursementStatus: 'PAID',
           createdAt: '2026-10-20T00:00:00Z',
         },
       ],
       employees: [
         {
           id: 'emp-1',
-          firstName: 'Abirami',
-          lastName: 'Natarajan',
-          email: 'abi@example.com',
-          ssnLast4: '5678',
-          payType: 'W2_HOURLY',
-          hourlyRate: 20,
-          annualSalary: 0,
-          address: '100 Oak Ln',
+          firstName: 'Alex',
+          lastName: 'Employee',
+          email: 'alex@example.com',
+          phone: '',
+          ssn: '123-45-5678',
+          ssnLastFour: '5678',
+          employmentType: 'W2_HOURLY',
+          payRate: 20,
+          streetAddress: '100 Oak Ln',
           city: 'Downingtown',
           state: 'pa',
           zip: '19335',
+          localTaxJurisdictionCode: '150202',
           residentPsdCode: '150202',
-          filingStatus: 'SINGLE',
-          w4Allowances: 0,
-          additionalWithholding: 0,
+          w4FilingStatus: 'SINGLE',
+          w4MultipleJobs: false,
+          w4DependentCredit: 0,
+          w4OtherIncome: 0,
+          w4Deductions: 0,
+          w4ExtraWithholding: 0,
           isActive: true,
-        },
+        } as any,
       ],
     });
 
     const lines = result.content.split('\r\n');
     expect(lines).toHaveLength(2);
     expect(lines[0]).toBe(
-      'E,2026,4,424656601,00000000,ImpactFlow Labs LLC,542 Prizer Ct,Downingtown,PA,19335,150302'
+      'E,2026,4,123456789,00000000,Acme Labs LLC,100 Main St,Downingtown,PA,19335,150302'
     );
     // Col A=SSN, B=Last First, C=Address, D=City, E=State(2), F=Zip, G=Year, H=Quarter, I=Wages, J=Withheld, K=PSD
     expect(lines[1]).toBe(
-      '000005678,Natarajan Abirami,100 Oak Ln,Downingtown,PA,19335,2026,4,800.00,9.00,150202'
+      '123455678,Employee Alex,100 Oak Ln,Downingtown,PA,19335,2026,4,800.00,9.00,150202'
     );
     const empCols = lines[1].split(',');
     expect(empCols).toHaveLength(11);
@@ -231,8 +253,8 @@ describe('taxUploadTemplateService', () => {
         company: {
           id: 'comp-1',
           name: 'Test LLC',
-          ein: '42-4656601',
-          stateTaxId: '20443336',
+          ein: '12-3456789',
+          stateTaxId: '00000000',
           address: '1 Main St',
           city: 'Downingtown',
           state: 'PA',
@@ -268,10 +290,10 @@ describe('taxUploadTemplateService', () => {
       template,
       company: {
         id: 'comp-1',
-        name: 'ImpactFlow Labs LLC',
-        ein: '42-4656601',
+        name: 'Acme Labs LLC',
+        ein: '12-3456789',
         stateTaxId: '00000000',
-        address: '542 Prizer Ct',
+        address: '100 Main St',
         city: 'Downingtown',
         state: 'PA',
         zip: '19335',
@@ -327,9 +349,9 @@ describe('taxUploadTemplateService', () => {
       employees: [
         {
           id: 'emp-1',
-          firstName: 'Abirami',
-          lastName: 'Natarajan',
-          email: 'abi@example.com',
+          firstName: 'Alex',
+          lastName: 'Employee',
+          email: 'alex@example.com',
           phone: '555-0001',
           ssnLastFour: '5678',
           ssn: '123-45-5678',
@@ -350,11 +372,12 @@ describe('taxUploadTemplateService', () => {
         } as any,
         {
           id: 'emp-2',
-          firstName: 'Vighnesh',
-          lastName: 'Vijayanathan',
-          email: 'vig@example.com',
+          firstName: 'Taylor',
+          lastName: 'Worker',
+          email: 'taylor@example.com',
           phone: '555-0002',
           ssnLastFour: '9999',
+          ssn: '219-45-9999',
           employmentType: 'W2_HOURLY',
           payRate: 20,
           w4FilingStatus: 'SINGLE',
@@ -379,11 +402,79 @@ describe('taxUploadTemplateService', () => {
     });
 
     const lines = result.content.split('\r\n');
-    expect(lines[1]).toBe('123455678,Natarajan Abirami,100 Oak Ln,Downingtown,PA,19335,2026,4,800.00,9.00,150202');
-    expect(lines[2]).toBe('000009999,Vijayanathan Vighnesh,200 Pine Ave,Downingtown,PA,19335,2026,4,640.00,7.20,150202');
-    expect(result.warnings).toContain(
-      'One or more employees only have last-4 SSN available; verify full 9-digit SSNs before portal upload.'
-    );
+    expect(lines[1]).toBe('123455678,Employee Alex,100 Oak Ln,Downingtown,PA,19335,2026,4,800.00,9.00,150202');
+    expect(lines[2]).toBe('219459999,Worker Taylor,200 Pine Ave,Downingtown,PA,19335,2026,4,640.00,7.20,150202');
+    expect(result.warnings).toHaveLength(0);
+  });
+
+  it('throws loudly when an employee only has last-4 SSN on file (no zero-padded placeholder)', () => {
+    const template: TaxFilingUploadTemplateRecord = {
+      companyId: 'comp-1',
+      portalKey: 'PA_KEYSTONE_EIT',
+      portalLabel: 'PA Local EIT — Keystone Collections Group',
+      jurisdiction: 'PA-LOCAL',
+      fileFormat: 'CSV',
+      isEnabled: true,
+      templateFileName: 'keystone-eit-template.csv',
+      templateContent: 'E,2026,1,259638527,7001,SAMPLE CO,100 MAIN ST,IRWIN,PA,15642,02180\n',
+      templateHashSha256: 'abc',
+      businessLocationPsd: '150302',
+    };
+    expect(() =>
+      generateTaxUploadExport({
+        template,
+        company: {
+          id: 'comp-1',
+          name: 'Acme Labs LLC',
+          ein: '12-3456789',
+          stateTaxId: '00000000',
+          address: '100 Main St',
+          city: 'Downingtown',
+          state: 'PA',
+          zip: '19335',
+        },
+        payrollRun: {
+          id: 'run-1',
+          periodStart: '2026-10-01',
+          periodEnd: '2026-10-15',
+          payDate: '2026-10-20',
+        },
+        payStubs: [
+          {
+            id: 'stub-1',
+            payrollRunId: 'run-1',
+            employeeId: 'emp-1',
+            periodStart: '2026-10-01',
+            periodEnd: '2026-10-15',
+            payDate: '2026-10-20',
+            hoursWorked: 40,
+            overtimeHours: 0,
+            hourlyRate: 20,
+            grossEarnings: 800,
+            federalIncomeTax: 0,
+            socialSecurityTax: 49.6,
+            medicareTax: 11.6,
+            stateIncomeTax: 24.56,
+            localIncomeTax: 9,
+            totalEmployeeTaxes: 94.76,
+            netPay: 705.24,
+            createdAt: '2026-10-20T00:00:00Z',
+          } as any,
+        ],
+        employees: [
+          {
+            id: 'emp-1',
+            firstName: 'Taylor',
+            lastName: 'Worker',
+            email: 'taylor@example.com',
+            ssnLastFour: '9999',
+            employmentType: 'W2_HOURLY',
+            payRate: 20,
+            isActive: true,
+          } as any,
+        ],
+      })
+    ).toThrow(/9-digit SSN/);
   });
 
   it('generates 17-column Keystone LST CSV without an L-record header row', () => {
@@ -404,10 +495,10 @@ describe('taxUploadTemplateService', () => {
       template,
       company: {
         id: 'comp-1',
-        name: 'ImpactFlow Labs LLC',
-        ein: '42-4656601',
+        name: 'Acme Labs LLC',
+        ein: '12-3456789',
         stateTaxId: '00000000',
-        address: '542 Prizer Ct',
+        address: '100 Main St',
         city: 'Downingtown',
         state: 'PA',
         zip: '19335',
@@ -444,13 +535,14 @@ describe('taxUploadTemplateService', () => {
       employees: [
         {
           id: 'emp-1',
-          firstName: 'Abirami',
-          lastName: 'Natarajan',
-          email: 'abi@example.com',
+          firstName: 'Alex',
+          lastName: 'Employee',
+          email: 'alex@example.com',
           ssnLastFour: '7890',
+          ssn: '123-45-7890',
           employmentType: 'W2_HOURLY',
           payRate: 20,
-          streetAddress: '542 Prizer ct',
+          streetAddress: '200 Example Ave',
           city: 'Downingtown',
           state: 'PA',
           zip: '19335',
@@ -466,7 +558,7 @@ describe('taxUploadTemplateService', () => {
     expect(cols).toHaveLength(17);
     expect(cols[10]).toBe('PA');
     expect(lines[0]).toBe(
-      '424656601,2026,4,000007890,Natarajan,Abirami,,542 Prizer ct,,Downingtown,PA,19335,10.00,150302,800.00,,'
+      '123456789,2026,4,123457890,Employee,Alex,,200 Example Ave,,Downingtown,PA,19335,10.00,150302,800.00,,'
     );
   });
 });

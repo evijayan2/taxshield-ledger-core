@@ -7,6 +7,27 @@
 
 import type { Employee, Organization, PayStub } from '../../types';
 import { calculateW2Summaries, type W2EmployeeSummary } from '../../utils/w2w3Data';
+import { toCents, fromCents } from '../../lib/money';
+import { validateTIN } from '../../lib/tinFormatting';
+
+const STATE_FIPS_CODES: Record<string, string> = {
+  AL: '01', AK: '02', AZ: '04', AR: '05', CA: '06', CO: '08', CT: '09', DE: '10',
+  DC: '11', FL: '12', GA: '13', HI: '15', ID: '16', IL: '17', IN: '18', IA: '19',
+  KS: '20', KY: '21', LA: '22', ME: '23', MD: '24', MA: '25', MI: '26', MN: '27',
+  MS: '28', MO: '29', MT: '30', NE: '31', NV: '32', NH: '33', NJ: '34', NM: '35',
+  NY: '36', NC: '37', ND: '38', OH: '39', OK: '40', OR: '41', PA: '42', RI: '44',
+  SC: '45', SD: '46', TN: '47', TX: '48', UT: '49', VT: '50', VA: '51', WA: '53',
+  WV: '54', WI: '55', WY: '56',
+};
+
+function resolveStateFips(stateCode: string): string {
+  const code = stateCode.trim().toUpperCase();
+  const fips = STATE_FIPS_CODES[code];
+  if (!fips) {
+    throw new Error(`Unsupported state code for EFW2 RS record: "${code}".`);
+  }
+  return fips;
+}
 
 export interface Efw2BatchResult {
   content: string;
@@ -32,8 +53,15 @@ function digits(value: string | undefined | null, length: number): string {
 }
 
 function cents(amount: number, length: number = 11): string {
-  const totalCents = Math.max(0, Math.round((amount || 0) * 100));
-  return String(totalCents).slice(-length).padStart(length, '0');
+  const totalCents = toCents(amount ?? 0, 'EFW2 amount');
+  if (totalCents < 0) {
+    throw new Error(`EFW2 amount cannot be negative (${totalCents} cents).`);
+  }
+  const str = String(totalCents);
+  if (str.length > length) {
+    throw new Error(`EFW2 amount overflow: ${totalCents} cents exceeds ${length}-digit field width.`);
+  }
+  return str.padStart(length, '0');
 }
 
 function finalizeRecord(fields: string[]): string {
@@ -123,9 +151,12 @@ function buildReRecord(org: Organization, taxYear: number): string {
 
 function resolveSsn9(summary: W2EmployeeSummary, emp: Employee | undefined, decryptedSsnMap?: Record<string, string>): string {
   const fromMap = emp?.id ? (decryptedSsnMap?.[emp.id] || '').replace(/\D/g, '') : '';
-  if (fromMap.length === 9) return fromMap;
+  if (fromMap.length === 9 && validateTIN(fromMap, 'SSN')) return fromMap;
   const rawSsn = (emp?.ssnLastFour || '').replace(/\D/g, '');
-  return rawSsn.length === 9 ? rawSsn : rawSsn.padStart(9, '0');
+  if (rawSsn.length === 9 && validateTIN(rawSsn, 'SSN')) return rawSsn;
+  throw new Error(
+    `Valid full 9-digit SSN is required for EFW2 filing (${summary.employeeName}).`
+  );
 }
 
 function buildRwRecord(summary: W2EmployeeSummary, emp: Employee | undefined, decryptedSsnMap?: Record<string, string>): string {
@@ -159,8 +190,8 @@ function buildRwRecord(summary: W2EmployeeSummary, emp: Employee | undefined, de
 
 function buildRsRecord(summary: W2EmployeeSummary, org: Organization, emp: Employee | undefined, decryptedSsnMap?: Record<string, string>): string {
   const ssn9 = resolveSsn9(summary, emp, decryptedSsnMap);
-  const stateCode = (summary.boxes.box15State || org.state || 'PA').toUpperCase();
-  const stateFips = stateCode === 'PA' ? '42' : '00';
+  const stateCode = (summary.boxes.box15State || org.state || '').toUpperCase();
+  const stateFips = resolveStateFips(stateCode);
 
   return finalizeRecord([
     'RS',
@@ -200,12 +231,12 @@ function buildRsRecord(summary: W2EmployeeSummary, org: Organization, emp: Emplo
 }
 
 function buildRtRecord(summaries: W2EmployeeSummary[]): string {
-  const totalBox1 = summaries.reduce((s, w) => s + w.boxes.box1Wages, 0);
-  const totalBox2 = summaries.reduce((s, w) => s + w.boxes.box2FedTax, 0);
-  const totalBox3 = summaries.reduce((s, w) => s + w.boxes.box3SsWages, 0);
-  const totalBox4 = summaries.reduce((s, w) => s + w.boxes.box4SsTax, 0);
-  const totalBox5 = summaries.reduce((s, w) => s + w.boxes.box5MedWages, 0);
-  const totalBox6 = summaries.reduce((s, w) => s + w.boxes.box6MedTax, 0);
+  const totalBox1 = fromCents(summaries.reduce((s, w) => s + toCents(w.boxes.box1Wages, 'box1Wages'), 0));
+  const totalBox2 = fromCents(summaries.reduce((s, w) => s + toCents(w.boxes.box2FedTax, 'box2FedTax'), 0));
+  const totalBox3 = fromCents(summaries.reduce((s, w) => s + toCents(w.boxes.box3SsWages, 'box3SsWages'), 0));
+  const totalBox4 = fromCents(summaries.reduce((s, w) => s + toCents(w.boxes.box4SsTax, 'box4SsTax'), 0));
+  const totalBox5 = fromCents(summaries.reduce((s, w) => s + toCents(w.boxes.box5MedWages, 'box5MedWages'), 0));
+  const totalBox6 = fromCents(summaries.reduce((s, w) => s + toCents(w.boxes.box6MedTax, 'box6MedTax'), 0));
 
   return finalizeRecord([
     'RT',
@@ -254,13 +285,8 @@ export function generateEfw2Batch(
 
   for (const summary of summaries) {
     const emp = empMap.get(summary.employeeId);
-    const decrypted = emp?.id ? (decryptedSsnMap?.[emp.id] || '').replace(/\D/g, '') : '';
-    const rawSsn = decrypted.length === 9 ? decrypted : (emp?.ssnLastFour || '').replace(/\D/g, '');
-    if (rawSsn.length < 9) {
-      warnings.push(
-        `Employee ${summary.employeeName} has only ${rawSsn.length} SSN digit(s) on file; full 9-digit SSN is required before uploading to SSA BSO.`
-      );
-    }
+    // Validate 9-digit SSN loudly — never emit zero-padded placeholder SSNs
+    resolveSsn9(summary, emp, decryptedSsnMap);
     lines.push(buildRwRecord(summary, emp, decryptedSsnMap));
     lines.push(buildRsRecord(summary, org, emp, decryptedSsnMap));
   }
@@ -268,7 +294,9 @@ export function generateEfw2Batch(
   lines.push(buildRtRecord(summaries));
   lines.push(buildRfRecord(summaries.length));
 
-  const totalBox1Wages = Math.round(summaries.reduce((s, w) => s + w.boxes.box1Wages, 0) * 100) / 100;
+  const totalBox1Wages = fromCents(
+    summaries.reduce((s, w) => s + toCents(w.boxes.box1Wages, 'box1Wages'), 0)
+  );
 
   return {
     content: lines.join('\r\n') + '\r\n',

@@ -145,6 +145,7 @@ model Company {
   taxPaymentAllocations TaxPaymentAllocation[]
   achBatches         AchBatch[]
   taxSettings        CompanyTaxSetting[]
+  w9InviteTokens     W9InviteToken[]
   experienceRateHistories ExperienceRateHistory[]
   taxFilingUploadTemplates TaxFilingUploadTemplate[]
 
@@ -1035,6 +1036,24 @@ model TaxFilingUploadTemplate {
   @@unique([companyId, portalKey])
   @@index([companyId, isEnabled])
   @@map("tax_filing_upload_templates")
+}
+
+model W9InviteToken {
+  id             String    @id @default(uuid())
+  tokenHash      String    @unique @map("token_hash")
+  companyId      String    @map("company_id")
+  employeeId     String    @map("employee_id")
+  contractorName String    @map("contractor_name")
+  companyName    String    @map("company_name")
+  expiresAt      DateTime  @map("expires_at")
+  usedAt         DateTime? @map("used_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  company        Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, employeeId])
+  @@index([expiresAt])
+  @@map("w9_invite_tokens")
 }
 
 

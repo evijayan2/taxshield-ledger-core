@@ -26,9 +26,12 @@ export function validateTIN(tin: string, tinType?: 'SSN' | 'EIN' | string): bool
   if (/^0{9}|1{9}|2{9}|3{9}|4{9}|5{9}|6{9}|7{9}|8{9}|9{9}$/.test(clean)) return false;
 
   if (tinType === 'SSN') {
-    // Area number cannot be 000, 666, or 900-999
+    // Area cannot be 000, 666, or 900-999; group cannot be 00; serial cannot be 0000
     const area = parseInt(clean.substring(0, 3), 10);
+    const group = parseInt(clean.substring(3, 5), 10);
+    const serial = parseInt(clean.substring(5, 9), 10);
     if (area === 0 || area === 666 || area >= 900) return false;
+    if (group === 0 || serial === 0) return false;
   }
   return true;
 }

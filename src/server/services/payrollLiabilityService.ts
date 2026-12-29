@@ -5,6 +5,8 @@
  */
 
 import type { PayStub } from '../../types';
+import { parseStrictIsoDate } from '../../lib/dateUtils';
+import { toCents, fromCents } from '../../lib/money';
 import type {
   PayrollTaxLiability,
   Federal941BundleSummary,
@@ -31,17 +33,20 @@ function cleanDigits(input: string): string {
 }
 
 /**
- * Parses YYYY-MM-DD into numeric [year, month, day] safely without timezone shifts.
+ * Parses YYYY-MM-DD (or Date via UTC components) into numeric [year, month, day] safely without timezone shifts.
  */
 export function parseDateParts(dateInput: string | Date): { year: number; month: number; day: number } {
   if (typeof dateInput === 'string') {
-    const parts = dateInput.split('T')[0].split('-').map(Number);
-    if (parts.length >= 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
-      return { year: parts[0], month: parts[1], day: parts[2] };
+    const strict = parseStrictIsoDate(dateInput);
+    if (!strict) {
+      throw new Error(`Invalid date string: expected valid YYYY-MM-DD.`);
     }
+    return strict;
   }
-  const d = new Date(dateInput);
-  return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
+  if (!(dateInput instanceof Date) || Number.isNaN(dateInput.getTime())) {
+    throw new Error('Invalid Date object.');
+  }
+  return { year: dateInput.getUTCFullYear(), month: dateInput.getUTCMonth() + 1, day: dateInput.getUTCDate() };
 }
 
 /**
@@ -111,7 +116,10 @@ export function generateTXPAddenda(
 ): string {
   const cleanId = cleanDigits(params.taxId);
   const periodEndYYMMDD = formatYYMMDD(params.taxPeriodEnd);
-  const amountCents = Math.round(params.amount * 100);
+  const amountCents = toCents(params.amount, 'TXP amount');
+  if (amountCents < 0) {
+    throw new Error('TXP payment amount cannot be negative.');
+  }
   const qualifier = params.taxQualifier || 'M';
   let segment = `TXP*${cleanId}*${params.taxTypeCode}*${periodEndYYMMDD}*${amountCents}*${qualifier}*`;
   if (params.checkNumber) segment += `**${params.checkNumber}*`;
@@ -120,23 +128,33 @@ export function generateTXPAddenda(
 }
 
 /**
- * Sums wage deductions and taxes across all paystubs in a run.
+ * Sums wage deductions and taxes across all paystubs in integer cents to prevent float drift.
  */
 function aggregateStubTaxes(payStubs: PayStub[]) {
-  return payStubs.reduce(
+  const sum = payStubs.reduce(
     (acc, s) => {
-      acc.fit += s.federalIncomeTax || 0;
-      acc.ss += (s.socialSecurityTax || 0) + (s.employerSocialSecurity || 0);
-      acc.med += (s.medicareTax || 0) + (s.employerMedicare || 0);
-      acc.futa += s.employerFuta || 0;
-      acc.sit += s.stateIncomeTax ?? s.paStateTax ?? 0;
-      acc.suta += (s.employerStateUnemployment ?? s.employerPaUc ?? 0) + (s.employeePaUc ?? 0);
-      acc.eit += s.localIncomeTax ?? s.paLocalEit ?? 0;
-      acc.lst += s.localFlatTax ?? s.paLst ?? 0;
+      acc.fit += toCents(s.federalIncomeTax || 0, 'federalIncomeTax');
+      acc.ss += toCents(s.socialSecurityTax || 0, 'socialSecurityTax') + toCents(s.employerSocialSecurity || 0, 'employerSocialSecurity');
+      acc.med += toCents(s.medicareTax || 0, 'medicareTax') + toCents(s.employerMedicare || 0, 'employerMedicare');
+      acc.futa += toCents(s.employerFuta || 0, 'employerFuta');
+      acc.sit += toCents(s.stateIncomeTax ?? s.paStateTax ?? 0, 'stateIncomeTax');
+      acc.suta += toCents(s.employerStateUnemployment ?? s.employerPaUc ?? 0, 'employerStateUnemployment') + toCents(s.employeePaUc ?? 0, 'employeePaUc');
+      acc.eit += toCents(s.localIncomeTax ?? s.paLocalEit ?? 0, 'localIncomeTax');
+      acc.lst += toCents(s.localFlatTax ?? s.paLst ?? 0, 'localFlatTax');
       return acc;
     },
     { fit: 0, ss: 0, med: 0, futa: 0, sit: 0, suta: 0, eit: 0, lst: 0 }
   );
+  return {
+    fit: fromCents(sum.fit),
+    ss: fromCents(sum.ss),
+    med: fromCents(sum.med),
+    futa: fromCents(sum.futa),
+    sit: fromCents(sum.sit),
+    suta: fromCents(sum.suta),
+    eit: fromCents(sum.eit),
+    lst: fromCents(sum.lst),
+  };
 }
 
 /**
@@ -149,7 +167,8 @@ function createLiability(
   jurisdictionCode: string,
   amount: number
 ): PayrollTaxLiability {
-  const rounded = Math.round(amount * 100) / 100;
+  const amountCents = toCents(amount, `${taxType} liability`);
+  const rounded = fromCents(amountCents);
   return {
     id: `${params.payrollRunId}_${agencyCode}_${taxType}`,
     companyId: params.companyId,
@@ -159,7 +178,7 @@ function createLiability(
     taxType,
     jurisdictionCode,
     amount: rounded,
-    amountCents: Math.round(rounded * 100),
+    amountCents,
     liabilityPeriodEnd: params.periodEnd,
     statutoryDueDate: calculateStatutoryDueDate(taxType, params.payDate),
     status: 'UNPAID',
@@ -208,9 +227,9 @@ export function buildFederal941Bundle(
   periodEnd: string
 ): Federal941BundleSummary {
   const fedItems = liabilities.filter((l) => l.agencyCode === 'IRS');
-  let fitAmount = 0;
-  let ficaSsAmount = 0;
-  let ficaMedAmount = 0;
+  let fitCents = 0;
+  let ficaSsCents = 0;
+  let ficaMedCents = 0;
   const liabilityIds: string[] = [];
   let isSettled = fedItems.length > 0;
   let confirmationNumber: string | null = null;
@@ -218,15 +237,16 @@ export function buildFederal941Bundle(
 
   for (const item of fedItems) {
     liabilityIds.push(item.id);
-    if (item.taxType === 'FIT') fitAmount += item.amount;
-    if (item.taxType === 'FICA_SS') ficaSsAmount += item.amount;
-    if (item.taxType === 'FICA_MED') ficaMedAmount += item.amount;
+    const cents = toCents(item.amount, `${item.taxType} amount`);
+    if (item.taxType === 'FIT') fitCents += cents;
+    if (item.taxType === 'FICA_SS') ficaSsCents += cents;
+    if (item.taxType === 'FICA_MED') ficaMedCents += cents;
     if (item.status !== 'SETTLED') isSettled = false;
     if (item.confirmationNumber) confirmationNumber = item.confirmationNumber;
     if (item.paidAt) paidAt = item.paidAt;
   }
 
-  const totalAmount = Math.round((fitAmount + ficaSsAmount + ficaMedAmount) * 100) / 100;
+  const totalAmount = fromCents(fitCents + ficaSsCents + ficaMedCents);
   const statutoryDueDate =
     fedItems[0]?.statutoryDueDate || calculateStatutoryDueDate('FIT', periodEnd);
   // Official IRS 941 EFTPS period end is the calendar quarter end
@@ -246,9 +266,9 @@ export function buildFederal941Bundle(
     taxPeriodEnd: quarterEnd,
     statutoryDueDate,
     totalAmount,
-    fitAmount: Math.round(fitAmount * 100) / 100,
-    ficaSsAmount: Math.round(ficaSsAmount * 100) / 100,
-    ficaMedAmount: Math.round(ficaMedAmount * 100) / 100,
+    fitAmount: fromCents(fitCents),
+    ficaSsAmount: fromCents(ficaSsCents),
+    ficaMedAmount: fromCents(ficaMedCents),
     liabilityIds,
     isSettled,
     confirmationNumber,

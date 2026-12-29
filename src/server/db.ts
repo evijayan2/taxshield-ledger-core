@@ -32,9 +32,10 @@ export function getPool(): pg.Pool | null {
   if (!pool) {
     // Enable SSL by default for Vercel Postgres / Neon / Cloud Postgres, disable for localhost/127.0.0.1
     const isLocalhost = connectionString.includes('localhost') || connectionString.includes('127.0.0.1');
+    const allowSelfSigned = process.env.PG_SSL_REJECT_UNAUTHORIZED === 'false';
     pool = new Pool({
       connectionString,
-      ssl: isLocalhost ? false : { rejectUnauthorized: false },
+      ssl: isLocalhost ? false : { rejectUnauthorized: !allowSelfSigned },
       max: 10,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,

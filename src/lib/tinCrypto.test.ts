@@ -33,9 +33,12 @@ describe('tinCrypto', () => {
       expect(validateTIN('999-99-9999', 'SSN')).toBe(false);
     });
 
-    it('rejects invalid SSN area numbers 000 or 666', () => {
+    it('rejects invalid SSN area numbers 000, 666, 900-999, group 00, and serial 0000', () => {
       expect(validateTIN('000-12-3456', 'SSN')).toBe(false);
       expect(validateTIN('666-12-3456', 'SSN')).toBe(false);
+      expect(validateTIN('900-12-3456', 'SSN')).toBe(false);
+      expect(validateTIN('123-00-6789', 'SSN')).toBe(false);
+      expect(validateTIN('123-45-0000', 'SSN')).toBe(false);
     });
 
     it('rejects wrong length strings', () => {
@@ -104,6 +107,11 @@ describe('tinCrypto', () => {
           process.env.TIN_ENCRYPTION_KEY = origKey;
         }
       }
+    });
+
+    it('rejects non-hex 64-character encryption keys', () => {
+      const nonHex64 = 'z'.repeat(64);
+      expect(() => encryptTIN(sampleSSN, nonHex64)).toThrow('hexadecimal');
     });
 
     it('rejects empty inputs', () => {

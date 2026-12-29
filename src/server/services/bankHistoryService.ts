@@ -1,4 +1,5 @@
 import { Employee, EmployeeBankHistory, AuditLogEntry } from '../../types';
+import { parseStrictIsoDate, formatIsoDateParts } from '../../lib/dateUtils';
 
 export interface ActiveBankAccount {
   bankName: string;
@@ -24,14 +25,22 @@ export function maskAccountNumber(accountNumber: string): string {
 export function resolveActiveBankAccount(
   employee: Employee,
   bankHistory: EmployeeBankHistory[] = [],
-  dateStr: string = new Date().toISOString().split('T')[0]
+  dateStr?: string
 ): ActiveBankAccount {
-  const targetDate = new Date(dateStr);
+  const effectiveDateStr = dateStr ?? new Date().toISOString().split('T')[0];
+  const targetParts = parseStrictIsoDate(effectiveDateStr);
+  if (!targetParts) {
+    throw new Error(`Invalid bank account effective date: expected valid YYYY-MM-DD.`);
+  }
+  const targetKey = formatIsoDateParts(targetParts);
 
-  const activeRecord = (bankHistory || []).find(h => {
-    const start = new Date(h.effectiveDate);
-    const end = h.endDate ? new Date(h.endDate) : new Date('2099-12-31');
-    return start <= targetDate && end >= targetDate;
+  const activeRecord = (bankHistory || []).find((h) => {
+    const startParts = parseStrictIsoDate(h.effectiveDate);
+    if (!startParts) return false;
+    const startKey = formatIsoDateParts(startParts);
+    const endParts = h.endDate ? parseStrictIsoDate(h.endDate) : null;
+    const endKey = endParts ? formatIsoDateParts(endParts) : '2099-12-31';
+    return startKey <= targetKey && endKey >= targetKey;
   });
 
   if (activeRecord) {

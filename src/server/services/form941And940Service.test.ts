@@ -166,4 +166,16 @@ describe('form941And940Service', () => {
     const csv = generateForm940Csv(ws);
     expect(csv).toContain('"Line 12","Total FUTA tax after adjustments","42.00"');
   });
+
+  it('caps Form 941 Line 5a taxable Social Security wages at annual statutory wage base across quarters', () => {
+    const highEarnerStubs: PayStub[] = [
+      { ...stubs[1], id: 'he_q1', employeeId: 'emp_unrelated', payDate: '2026-03-15', periodEnd: '2026-03-14', grossEarnings: 150000 },
+      { ...stubs[1], id: 'he_q2', employeeId: 'emp_unrelated', payDate: '2026-04-15', periodEnd: '2026-04-14', grossEarnings: 60000 },
+    ];
+    const wsQ2 = buildForm941Worksheet(org, highEarnerStubs, 2026, 2);
+    expect(wsQ2.line2WagesTipsComp).toBe(60000);
+    expect(wsQ2.line5aTaxableSsWages).toBeLessThan(60000);
+    expect(wsQ2.line5aTaxableSsWages).toBeGreaterThanOrEqual(0);
+    expect(wsQ2.line5cTaxableMedWages).toBe(60000);
+  });
 });

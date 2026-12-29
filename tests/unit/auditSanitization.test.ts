@@ -45,7 +45,7 @@ describe('Audit Payload Sanitizer', () => {
     const sanitized = sanitizeAuditPayload(raw) as any;
 
     expect(sanitized.companyId).toBe('comp-1');
-    expect(sanitized.user.email).toBe('alice@example.com');
+    expect(sanitized.user.email).toBe('••••');
     expect(sanitized.user.token).toBe('••••');
     expect(sanitized.bankAccounts[0].bankName).toBe('Chase');
     expect(sanitized.bankAccounts[0].accountNumber).toBe('••••');

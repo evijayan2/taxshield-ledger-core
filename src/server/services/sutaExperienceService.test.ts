@@ -75,6 +75,11 @@ describe('sutaExperienceService', () => {
       expect(result.error).toContain('below state statutory floor');
       expect(result.error).toContain('0.500%');
     });
+
+    it('rejects NaN and Infinity rates', () => {
+      expect(validateSutaRateBounds(Number.NaN).valid).toBe(false);
+      expect(validateSutaRateBounds(Number.POSITIVE_INFINITY).valid).toBe(false);
+    });
   });
 
   describe('resolveSutaRate', () => {

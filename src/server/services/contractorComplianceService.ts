@@ -2,10 +2,11 @@ import { randomHex, sha256Hex } from '../../lib/isomorphicCrypto';
 import { prisma } from '../../lib/prisma';
 import { recordAuditLog } from '../../lib/audit';
 import { logInfo, logError } from '../../lib/logger';
-import { encryptTIN, maskTIN, decryptTIN } from '../../lib/tinCrypto';
+import { encryptTIN, maskTIN, validateTIN, normalizeTIN } from '../../lib/tinCrypto';
+import { escapeCsvCell } from '../../lib/csv';
+import { assertPositiveFinite } from '../../lib/money';
 import type {
   Contractor1099Status,
-  ContractorComplianceSummary,
   FormW9Record,
   TaxClassification,
 } from '../../commercialTypes';
@@ -101,15 +102,114 @@ export function generateW9TokenPair(): { rawToken: string; tokenHash: string } {
   return { rawToken, tokenHash };
 }
 
+const ALLOWED_TAX_CLASSIFICATIONS = new Set<string>([
+  'INDIVIDUAL_SOLE_PROPRIETOR',
+  'C_CORPORATION',
+  'S_CORPORATION',
+  'PARTNERSHIP',
+  'LLC_DISREGARDED',
+  'LLC_C_CORP',
+  'LLC_S_CORP',
+  'LLC_PARTNERSHIP',
+  'OTHER',
+]);
+
+const US_STATE_CODE_RE = /^[A-Z]{2}$/;
+const US_ZIP_CODE_RE = /^\d{5}(-\d{4})?$/;
+
+export class W9ValidationError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'W9ValidationError';
+    this.statusCode = statusCode;
+  }
+}
+
 /**
- * Certifies and stores a Form W-9 submission with encrypted TIN and audit record.
+ * Verifies an employee/contractor belongs to the target company. Throws 403/404-style error if not.
+ */
+export async function verifyContractorCompanyOwnership(companyId: string, employeeId: string): Promise<void> {
+  if (!companyId || !employeeId) {
+    throw new W9ValidationError('Both companyId and employeeId are required.', 400);
+  }
+  const employee = await prisma.employee.findFirst({
+    where: { id: employeeId, companyId },
+    select: { id: true, companyId: true },
+  });
+  if (!employee) {
+    throw new W9ValidationError('Contractor does not belong to the specified company.', 403);
+  }
+}
+
+function validateW9Input(input: CertifyW9Input): {
+  cleanTin: string;
+  taxClassification: string;
+  state: string;
+  zipCode: string;
+  address: string;
+  city: string;
+  businessName: string | null;
+  certifiedSignature: string;
+} {
+  if (input.tinType !== 'SSN' && input.tinType !== 'EIN') {
+    throw new W9ValidationError('Invalid TIN type: expected SSN or EIN.');
+  }
+  const cleanTin = normalizeTIN(input.tin || '');
+  if (!validateTIN(cleanTin, input.tinType)) {
+    throw new W9ValidationError(`Invalid ${input.tinType} format.`);
+  }
+  const taxClassification = String(input.taxClassification || '').trim().toUpperCase();
+  if (!ALLOWED_TAX_CLASSIFICATIONS.has(taxClassification)) {
+    throw new W9ValidationError('Invalid tax classification.');
+  }
+  const state = String(input.state || '').trim().toUpperCase();
+  if (!US_STATE_CODE_RE.test(state)) {
+    throw new W9ValidationError('Invalid 2-letter state code.');
+  }
+  const zipCode = String(input.zipCode || '').trim();
+  if (!US_ZIP_CODE_RE.test(zipCode)) {
+    throw new W9ValidationError('Invalid ZIP code format.');
+  }
+  const address = String(input.address || '').trim();
+  const city = String(input.city || '').trim();
+  const certifiedSignature = String(input.certifiedSignature || '').trim();
+  const businessName = input.businessName ? String(input.businessName).trim() : null;
+
+  if (!address || address.length > 200) throw new W9ValidationError('Valid street address is required.');
+  if (!city || city.length > 100) throw new W9ValidationError('Valid city is required.');
+  if (!certifiedSignature || certifiedSignature.length > 150) {
+    throw new W9ValidationError('Certified signature is required.');
+  }
+  if (businessName && businessName.length > 200) {
+    throw new W9ValidationError('Business name exceeds maximum length.');
+  }
+
+  return { cleanTin, taxClassification, state, zipCode, address, city, businessName, certifiedSignature };
+}
+
+/**
+ * Certifies and stores a Form W-9 submission with tenant ownership verification,
+ * strict server-side validation, encrypted TIN, and audit record.
+ * Never returns tinEncrypted or ipAddress.
  * @param input Submitted W-9 form fields.
- * @returns Saved FormW9Record entity.
+ * @returns Saved FormW9Record DTO without sensitive ciphertext or IP address.
  */
 export async function certifyFormW9(input: CertifyW9Input): Promise<FormW9Record> {
-  const tinEncrypted = encryptTIN(input.tin);
-  const tinMasked = maskTIN(input.tin, input.tinType);
-  const isEligible = !isCorporateExempt(input.taxClassification);
+  const validated = validateW9Input(input);
+  await verifyContractorCompanyOwnership(input.companyId, input.employeeId);
+
+  const existing = await prisma.formW9Record.findUnique({
+    where: { employeeId: input.employeeId },
+    select: { companyId: true },
+  });
+  if (existing && existing.companyId !== input.companyId) {
+    throw new W9ValidationError('W-9 record belongs to another company.', 403);
+  }
+
+  const tinEncrypted = encryptTIN(validated.cleanTin);
+  const tinMasked = maskTIN(validated.cleanTin, input.tinType);
+  const isEligible = !isCorporateExempt(validated.taxClassification);
 
   try {
     const record = await prisma.formW9Record.upsert({
@@ -117,31 +217,31 @@ export async function certifyFormW9(input: CertifyW9Input): Promise<FormW9Record
       create: {
         companyId: input.companyId,
         employeeId: input.employeeId,
-        businessName: input.businessName || null,
-        taxClassification: input.taxClassification,
+        businessName: validated.businessName,
+        taxClassification: validated.taxClassification,
         tinType: input.tinType,
         tinMasked,
         tinEncrypted,
-        address: input.address,
-        city: input.city,
-        state: input.state,
-        zipCode: input.zipCode,
-        certifiedSignature: input.certifiedSignature,
+        address: validated.address,
+        city: validated.city,
+        state: validated.state,
+        zipCode: validated.zipCode,
+        certifiedSignature: validated.certifiedSignature,
         certifiedAt: new Date(),
         ipAddress: input.ipAddress || null,
         is1099Eligible: isEligible,
       },
       update: {
-        businessName: input.businessName || null,
-        taxClassification: input.taxClassification,
+        businessName: validated.businessName,
+        taxClassification: validated.taxClassification,
         tinType: input.tinType,
         tinMasked,
         tinEncrypted,
-        address: input.address,
-        city: input.city,
-        state: input.state,
-        zipCode: input.zipCode,
-        certifiedSignature: input.certifiedSignature,
+        address: validated.address,
+        city: validated.city,
+        state: validated.state,
+        zipCode: validated.zipCode,
+        certifiedSignature: validated.certifiedSignature,
         certifiedAt: new Date(),
         ipAddress: input.ipAddress || null,
         is1099Eligible: isEligible,
@@ -154,7 +254,7 @@ export async function certifyFormW9(input: CertifyW9Input): Promise<FormW9Record
       entityId: record.id,
       action: 'UPDATE',
       actorId: input.employeeId,
-      newState: { tinMasked, taxClassification: input.taxClassification, isEligible },
+      newState: { tinMasked, taxClassification: validated.taxClassification, isEligible },
       reason: 'Contractor submitted and certified Form W-9 signature',
     });
 
@@ -168,6 +268,7 @@ export async function certifyFormW9(input: CertifyW9Input): Promise<FormW9Record
 
 /**
  * Builds an IRS Publication 1220 compliant CSV manifest for IRIS/FIRE electronic 1099-NEC transmission.
+ * Formula-neutralizes and RFC-4180 escapes all text cells including state.
  * @param payerEin Company EIN without hyphens.
  * @param payerName Company legal name.
  * @param taxYear 4-digit tax year string.
@@ -181,6 +282,7 @@ export function generateIrisCsvManifest(
   payees: IrisPayeeExport[]
 ): string {
   const cleanPayerEin = payerEin.replace(/[^0-9]/g, '');
+  const cleanTaxYear = String(taxYear).replace(/[^0-9]/g, '');
   const headers = [
     'RecordType',
     'PayerTIN',
@@ -197,61 +299,68 @@ export function generateIrisCsvManifest(
     'Box1NonemployeeComp',
   ];
 
-  const rows = payees.map((p) => [
-    'B',
-    cleanPayerEin,
-    `"${payerName.replace(/"/g, '""')}"`,
-    taxYear,
-    p.tinType,
-    p.tinPlain.replace(/[^0-9]/g, ''),
-    `"${p.legalName.replace(/"/g, '""')}"`,
-    p.businessName ? `"${p.businessName.replace(/"/g, '""')}"` : '""',
-    `"${p.address.replace(/"/g, '""')}"`,
-    `"${p.city.replace(/"/g, '""')}"`,
-    p.state,
-    p.zipCode.replace(/[^0-9]/g, ''),
-    p.compensationAmount.toFixed(2),
-  ]);
+  let totalCompCents = 0;
+  const rows = payees.map((p) => {
+    const compAmount = assertPositiveFinite(p.compensationAmount, 'compensationAmount');
+    const compCents = Math.round(compAmount * 100);
+    totalCompCents += compCents;
+    const stateClean = String(p.state || '').trim().toUpperCase();
+    return [
+      'B',
+      cleanPayerEin,
+      escapeCsvCell(payerName),
+      cleanTaxYear,
+      p.tinType === '1' ? '1' : '2',
+      p.tinPlain.replace(/[^0-9]/g, ''),
+      escapeCsvCell(p.legalName),
+      p.businessName ? escapeCsvCell(p.businessName) : '""',
+      escapeCsvCell(p.address),
+      escapeCsvCell(p.city),
+      escapeCsvCell(stateClean),
+      p.zipCode.replace(/[^0-9]/g, ''),
+      (compCents / 100).toFixed(2),
+    ];
+  });
 
-  const totalComp = payees.reduce((acc, p) => acc + p.compensationAmount, 0);
   const footerRow = [
     'C',
     cleanPayerEin,
-    `"${payerName.replace(/"/g, '""')}"`,
-    taxYear,
+    escapeCsvCell(payerName),
+    cleanTaxYear,
     payees.length.toString(),
-    totalComp.toFixed(2),
+    (totalCompCents / 100).toFixed(2),
   ];
 
   return [headers.join(','), ...rows.map((r) => r.join(',')), footerRow.join(',')].join('\n');
 }
 
 /**
- * Maps raw database FormW9Record to domain FormW9Record interface.
+ * Maps raw database FormW9Record to domain FormW9Record DTO, dropping tinEncrypted and ipAddress.
  * @param raw Prisma database entity.
- * @returns Clean interface.
+ * @returns Clean DTO interface safe for API responses.
  */
-function mapW9Record(raw: any): FormW9Record {
+function mapW9Record(raw: Record<string, unknown>): FormW9Record {
+  const certifiedAt = raw.certifiedAt instanceof Date ? raw.certifiedAt.toISOString() : String(raw.certifiedAt ?? '');
+  const createdAt = raw.createdAt instanceof Date ? raw.createdAt.toISOString() : undefined;
+  const updatedAt = raw.updatedAt instanceof Date ? raw.updatedAt.toISOString() : undefined;
   return {
-    id: raw.id,
-    companyId: raw.companyId,
-    employeeId: raw.employeeId,
-    businessName: raw.businessName,
-    taxClassification: raw.taxClassification,
-    tinType: raw.tinType,
-    tinMasked: raw.tinMasked,
-    tinEncrypted: raw.tinEncrypted,
-    exemptPayeeCode: raw.exemptPayeeCode,
-    fatcaCode: raw.fatcaCode,
-    address: raw.address,
-    city: raw.city,
-    state: raw.state,
-    zipCode: raw.zipCode,
-    certifiedSignature: raw.certifiedSignature,
-    certifiedAt: raw.certifiedAt?.toISOString(),
-    ipAddress: raw.ipAddress,
-    is1099Eligible: raw.is1099Eligible,
-    createdAt: raw.createdAt?.toISOString(),
-    updatedAt: raw.updatedAt?.toISOString(),
+    id: String(raw.id),
+    companyId: String(raw.companyId),
+    employeeId: String(raw.employeeId),
+    businessName: (raw.businessName as string | null) ?? null,
+    taxClassification: String(raw.taxClassification),
+    tinType: String(raw.tinType),
+    tinMasked: String(raw.tinMasked),
+    exemptPayeeCode: (raw.exemptPayeeCode as string | null) ?? null,
+    fatcaCode: (raw.fatcaCode as string | null) ?? null,
+    address: String(raw.address),
+    city: String(raw.city),
+    state: String(raw.state),
+    zipCode: String(raw.zipCode),
+    certifiedSignature: String(raw.certifiedSignature),
+    certifiedAt,
+    is1099Eligible: Boolean(raw.is1099Eligible),
+    createdAt,
+    updatedAt,
   };
 }

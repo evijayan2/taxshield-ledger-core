@@ -177,7 +177,6 @@ export function randomHex(byteCount: number = 32): string {
     const nodeCrypto = require('crypto');
     return nodeCrypto.randomBytes(byteCount).toString('hex');
   } catch {
-    // Ultimate deterministic math fallback for constrained testing
-    return Array.from({ length: byteCount }, () => Math.floor(Math.random() * 256).toString(16).padStart(2, '0')).join('');
+    throw new Error('Cryptographically secure random generator is unavailable in this runtime.');
   }
 }

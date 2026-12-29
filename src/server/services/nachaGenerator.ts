@@ -9,6 +9,7 @@ import {
   Employee,
 } from '../../types';
 import { sha256Hex } from '../../lib/isomorphicCrypto';
+import { parseStrictIsoDate } from '../../lib/dateUtils';
 import { isValidAbaRouting } from '../../utils/validators';
 import { resolveActiveBankAccount } from './bankHistoryService';
 import {
@@ -19,20 +20,28 @@ import {
 
 export { NachaValidationError };
 
+const MAX_NACHA_ENTRY_DOLLARS = 10_000_000;
+
 /**
- * Parses a YYYY-MM-DD date string into a local Date without UTC day-shift.
+ * Parses a strict YYYY-MM-DD date string into a local Date without UTC day-shift.
+ * Throws NachaValidationError on invalid date strings (no silent fallback to today).
  */
-function parseLocalDate(dateVal?: string | Date | null): Date {
-  if (dateVal instanceof Date) return dateVal;
-  if (typeof dateVal === 'string') {
-    const match = dateVal.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (match) {
-      return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-    }
-    const parsed = new Date(dateVal);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
+function parseLocalDate(dateVal?: string | Date | null, label = 'date'): Date {
+  if (dateVal === undefined || dateVal === null || dateVal === '') {
+    const now = new Date();
+    return new Date(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   }
-  return new Date();
+  if (dateVal instanceof Date) {
+    if (Number.isNaN(dateVal.getTime())) {
+      throw new NachaValidationError(`Invalid ${label}: Date is NaN`);
+    }
+    return dateVal;
+  }
+  const parts = parseStrictIsoDate(dateVal);
+  if (!parts) {
+    throw new NachaValidationError(`Invalid ${label}: expected valid YYYY-MM-DD date`);
+  }
+  return new Date(parts.year, parts.month - 1, parts.day);
 }
 
 /**
@@ -63,8 +72,11 @@ function validateNachaInputs(company: NachaCompanyInfo, entries: NachaEntryInput
     if (!cleanDigits(entry.accountNumber)) {
       throw new NachaValidationError(`Missing account number for ${entry.employeeName}`);
     }
-    if (entry.amount <= 0) {
-      throw new NachaValidationError(`Entry amount must be positive for ${entry.employeeName}`);
+    if (typeof entry.amount !== 'number' || !Number.isFinite(entry.amount) || entry.amount <= 0) {
+      throw new NachaValidationError(`Entry amount must be a finite positive number for ${entry.employeeName}`);
+    }
+    if (entry.amount > MAX_NACHA_ENTRY_DOLLARS) {
+      throw new NachaValidationError(`Entry amount exceeds maximum allowed NACHA limit for ${entry.employeeName}`);
     }
   }
   return odfi;
@@ -90,7 +102,7 @@ function buildNachaInstance(
       routing: odfi,
     },
     fileIdModifier: (options.fileIdModifier || 'A').slice(0, 1).toUpperCase(),
-    creationDate: parseLocalDate(options.fileCreationDate),
+    creationDate: parseLocalDate(options.fileCreationDate, 'fileCreationDate'),
   });
 
   const batch = nacha.ppd({
@@ -99,7 +111,7 @@ function buildNachaInstance(
       id: formatNachaCompanyId(company.ein),
     },
     entryDescription: (options.companyEntryDescription || 'PAYROLL').slice(0, 10),
-    effectiveDate: parseLocalDate(options.effectiveEntryDate),
+    effectiveDate: parseLocalDate(options.effectiveEntryDate, 'effectiveEntryDate'),
   });
 
   for (let i = 0; i < entries.length; i++) {

@@ -1,4 +1,5 @@
 import { sha256Hex } from '../../lib/isomorphicCrypto';
+import { isRealCalendarDate, formatIsoDateParts, parseStrictIsoDate } from '../../lib/dateUtils';
 import { ParsedBankRow } from '../../commercialTypes';
 
 export interface BankCsvParseResult {
@@ -12,46 +13,47 @@ export interface BankCsvParseResult {
   accountMask?: string;
 }
 
+const MAX_BANK_AMOUNT_DOLLARS = 100_000_000;
+
 /**
- * Normalizes date strings (MM/DD/YYYY, YYYY-MM-DD, M/D/YYYY, etc.) into ISO YYYY-MM-DD.
+ * Normalizes date strings (MM/DD/YYYY, YYYY-MM-DD, M/D/YYYY, MM-DD-YYYY) into strict real ISO YYYY-MM-DD.
+ * Rejects impossible calendar dates (e.g. 2026-02-31, 13/45/2026).
  */
 export function normalizeDate(dateStr: string): string | null {
   if (!dateStr) return null;
   const clean = dateStr.trim();
 
-  // Match YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-    return clean;
+  // Match strict YYYY-MM-DD (or ISO timestamp prefix)
+  const isoParts = parseStrictIsoDate(clean);
+  if (isoParts && /^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return formatIsoDateParts(isoParts);
   }
 
   // Match MM/DD/YYYY or M/D/YYYY
   const slashMatch = clean.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (slashMatch) {
-    const month = slashMatch[1].padStart(2, '0');
-    const day = slashMatch[2].padStart(2, '0');
-    const year = slashMatch[3];
-    return `${year}-${month}-${day}`;
+    const month = Number(slashMatch[1]);
+    const day = Number(slashMatch[2]);
+    const year = Number(slashMatch[3]);
+    if (!isRealCalendarDate(year, month, day)) return null;
+    return formatIsoDateParts({ year, month, day });
   }
 
   // Match MM-DD-YYYY or M-D-YYYY
   const dashMatch = clean.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
   if (dashMatch) {
-    const month = dashMatch[1].padStart(2, '0');
-    const day = dashMatch[2].padStart(2, '0');
-    const year = dashMatch[3];
-    return `${year}-${month}-${day}`;
-  }
-
-  const parsed = new Date(clean);
-  if (!isNaN(parsed.getTime())) {
-    return parsed.toISOString().split('T')[0];
+    const month = Number(dashMatch[1]);
+    const day = Number(dashMatch[2]);
+    const year = Number(dashMatch[3]);
+    if (!isRealCalendarDate(year, month, day)) return null;
+    return formatIsoDateParts({ year, month, day });
   }
 
   return null;
 }
 
 /**
- * Cleans currency strings into numeric float.
+ * Cleans currency strings into finite numeric float within sane bounds.
  * Handles: "$1,250.00", "-$45.50", "(45.50)", "45.50-"
  */
 export function parseCurrencyAmount(rawStr: string): { amount: number; isNegative: boolean } | null {
@@ -73,12 +75,13 @@ export function parseCurrencyAmount(rawStr: string): { amount: number; isNegativ
 
   // Strip dollar signs, commas, extra spaces
   str = str.replace(/[$,\s]/g, '');
-  const val = parseFloat(str);
-  if (isNaN(val)) return null;
+  if (!/^\d+(?:\.\d+)?$/.test(str)) return null;
+  const val = Number(str);
+  if (!Number.isFinite(val) || val > MAX_BANK_AMOUNT_DOLLARS) return null;
 
   return {
     amount: Math.abs(val),
-    isNegative: isNegative || val < 0,
+    isNegative,
   };
 }
 
@@ -230,8 +233,8 @@ export function parseBankCsv(
   }
 
   const parsedRows: ParsedBankRow[] = [];
-  let totalDebits = 0;
-  let totalCredits = 0;
+  let totalDebitsCents = 0;
+  let totalCreditsCents = 0;
 
   for (let i = headerIndex + 1; i < lines.length; i++) {
     const rawLine = lines[i];
@@ -297,16 +300,18 @@ export function parseBankCsv(
       continue;
     }
 
+    const amountCents = Math.round(finalAmount * 100);
     if (transactionType === 'DEBIT') {
-      totalDebits += finalAmount;
+      totalDebitsCents += amountCents;
     } else {
-      totalCredits += finalAmount;
+      totalCreditsCents += amountCents;
     }
 
+    const roundedAmount = amountCents / 100;
     const fingerprint = generateTransactionFingerprint(
       companyId,
       isoDate,
-      finalAmount,
+      roundedAmount,
       transactionType,
       cleanPayee
     );
@@ -315,22 +320,22 @@ export function parseBankCsv(
       date: isoDate,
       rawDescription,
       cleanPayee,
-      amount: Math.round(finalAmount * 100) / 100,
+      amount: roundedAmount,
       transactionType,
       fitid,
       fingerprint,
     });
   }
 
-  const netAmount = Math.round((totalCredits - totalDebits) * 100) / 100;
+  const netAmountCents = totalCreditsCents - totalDebitsCents;
 
   return {
     success: parsedRows.length > 0,
     rows: parsedRows,
     totalRows: parsedRows.length,
-    totalDebits: Math.round(totalDebits * 100) / 100,
-    totalCredits: Math.round(totalCredits * 100) / 100,
-    netAmount,
+    totalDebits: totalDebitsCents / 100,
+    totalCredits: totalCreditsCents / 100,
+    netAmount: netAmountCents / 100,
     warnings,
     accountMask,
   };

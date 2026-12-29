@@ -103,12 +103,15 @@ export function validateSutaRateBounds(
   rate: number,
   statutoryBounds?: { ceilingRate?: number; floorRate?: number }
 ): SutaValidationResult {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) {
+    return { valid: false, error: 'SUTA experience rate must be a finite number' };
+  }
   if (rate < 0) {
     return { valid: false, error: 'SUTA experience rate cannot be negative' };
   }
 
   const ceiling = statutoryBounds?.ceilingRate ?? 0.15;
-  if (rate > ceiling) {
+  if (!Number.isFinite(ceiling) || rate > ceiling) {
     return {
       valid: false,
       error: `SUTA rate ${formatRatePercent(rate)} exceeds state statutory ceiling of ${formatRatePercent(ceiling)}`,
@@ -116,7 +119,7 @@ export function validateSutaRateBounds(
   }
 
   const floor = statutoryBounds?.floorRate ?? 0.0;
-  if (rate < floor) {
+  if (!Number.isFinite(floor) || rate < floor) {
     return {
       valid: false,
       error: `SUTA rate ${formatRatePercent(rate)} is below state statutory floor of ${formatRatePercent(floor)}`,
@@ -161,7 +164,16 @@ export function resolveSutaRate(params: {
 
     if (validHistory) {
       const activeRate = Number(validHistory.rateDecimal);
-      const wageCap = validHistory.wageBaseOverride ? Number(validHistory.wageBaseOverride) : statutory.wageCap;
+      if (!Number.isFinite(activeRate) || activeRate < 0 || activeRate > 1) {
+        throw new Error(`Invalid SUTA experience rate stored for ${normState}.`);
+      }
+      const rawOverride = validHistory.wageBaseOverride !== undefined && validHistory.wageBaseOverride !== null
+        ? Number(validHistory.wageBaseOverride)
+        : undefined;
+      if (rawOverride !== undefined && (!Number.isFinite(rawOverride) || rawOverride <= 0)) {
+        throw new Error(`Invalid SUTA wage base override stored for ${normState}.`);
+      }
+      const wageCap = rawOverride ?? statutory.wageCap;
       logInfo('Resolved assigned SUTA experience rate', { state: normState, rate: activeRate });
       return {
         rate: activeRate,

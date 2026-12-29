@@ -1,5 +1,6 @@
 import { Employee, MileageLog, ComplianceTask, EmployeeResidenceHistory, EmployeeWorkLocationHistory, PayStubTaxLine, EmployeeBenefitElection, CompanyTaxSetting, SutaRateResolution, CompanyEntityType } from '../types';
 import { resolveActiveRuleSync, computeFederalWithholdingFromRule } from '../server/rules-engine/taxRulesEngine';
+import { logWarn } from '../lib/logger';
 import { findDistrictByPsdCode } from './paSchoolDistricts';
 import { resolvePayPeriodResidences } from '../server/services/residenceHistoryService';
 import { resolveEmployeeJurisdictions } from '../server/services/jurisdictionResolver';
@@ -244,7 +245,11 @@ function resolveLocalServicesTaxAnnualAmount(localityCode: string | undefined, a
     const rule = resolveActiveRuleSync(`PA-PSD-${psdCode}`, `PA_LOCAL_LST_${psdCode}`, defDate);
     const amount = rule.payload.rate ?? rule.payload.ratePerMile;
     return typeof amount === 'number' ? amount : 0;
-  } catch {
+  } catch (err) {
+    logWarn('No active local LST rule found; defaulting annual LST amount to 0', {
+      localityCode: psdCode,
+      error: err,
+    });
     return 0;
   }
 }

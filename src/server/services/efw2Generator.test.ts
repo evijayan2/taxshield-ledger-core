@@ -94,18 +94,26 @@ describe('efw2Generator', () => {
     expect(lines[2].slice(2, 11)).toBe('123456789');
   });
 
-  it('warns when employee only has 4-digit SSN on file', () => {
+  it('throws loudly when employee only has 4-digit SSN on file (no zero-padded placeholders)', () => {
     const maskedEmp = [{ ...employees[0], ssnLastFour: '6789' }];
-    const result = generateEfw2Batch(org, maskedEmp, stubs, 2026);
-    expect(result.warnings.length).toBe(1);
-    expect(result.warnings[0]).toContain('9-digit SSN');
+    expect(() => generateEfw2Batch(org, maskedEmp, stubs, 2026)).toThrow(/9-digit SSN/);
+  });
+
+  it('throws loudly on unsupported state code', () => {
+    const badStateEmp = [{ ...employees[0], state: 'ZZ' }];
+    expect(() => generateEfw2Batch(org, badStateEmp, stubs, 2026)).toThrow(/Unsupported state code/);
+  });
+
+  it('throws loudly on EFW2 amount overflow instead of truncating digits', () => {
+    const hugeStub = [{ ...stubs[0], grossEarnings: 1_000_000_000 }];
+    expect(() => generateEfw2Batch(org, employees, hugeStub, 2026)).toThrow(/overflow/i);
   });
 
   it('uses decrypted 9-digit SSN map when provided for encrypted employee SSNs', () => {
     const maskedEmp = [{ ...employees[0], ssnLastFour: '6789', ssnEncrypted: 'iv:tag:cipher' }];
-    const result = generateEfw2Batch(org, maskedEmp, stubs, 2026, { emp_1: '987656789' });
+    const result = generateEfw2Batch(org, maskedEmp, stubs, 2026, { emp_1: '219456789' });
     expect(result.warnings).toHaveLength(0);
     const lines = result.content.split('\r\n').filter((l) => l.length > 0);
-    expect(lines[2].slice(2, 11)).toBe('987656789');
+    expect(lines[2].slice(2, 11)).toBe('219456789');
   });
 });

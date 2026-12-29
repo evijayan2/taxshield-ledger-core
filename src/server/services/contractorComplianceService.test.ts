@@ -50,9 +50,9 @@ describe('contractorComplianceService', () => {
   });
 
   describe('resolve1099NecThreshold', () => {
-    it('dynamically resolves statutory $600 threshold from active FED_1099_NEC_THRESHOLD tax rule', () => {
+    it('dynamically resolves statutory $2,000 threshold from active FED_1099_NEC_THRESHOLD tax rule', () => {
       const threshold = resolve1099NecThreshold();
-      expect(threshold).toBe(600.00);
+      expect(threshold).toBe(2000.00);
     });
   });
 
@@ -105,6 +105,27 @@ describe('contractorComplianceService', () => {
       expect(lines[2]).toContain('1200.00');
       // Summary (C record)
       expect(lines[3]).toContain('C,123456789,"Acme Consulting LLC",2026,2,1950.00');
+    });
+
+    it('neutralizes CSV formula injection and escapes state field', () => {
+      const csv = generateIrisCsvManifest('12-3456789', '=cmd|evil', '2026', [
+        {
+          tinType: '2',
+          tinPlain: '219-45-6789',
+          legalName: '+SUM(A1)',
+          address: '@addr',
+          city: '-city',
+          state: '=PA',
+          zipCode: '19104',
+          compensationAmount: 100,
+        },
+      ]);
+      const lines = csv.split('\n');
+      expect(lines[1]).toContain('"\'=cmd|evil"');
+      expect(lines[1]).toContain('"\'+SUM(A1)"');
+      expect(lines[1]).toContain('"\'@addr"');
+      expect(lines[1]).toContain('"\'-city"');
+      expect(lines[1]).toContain('"\'=PA"');
     });
   });
 });

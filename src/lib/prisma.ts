@@ -11,11 +11,37 @@ const isDev = !isBrowser && process.env?.NODE_ENV === 'development';
 const isProd = !isBrowser && process.env?.NODE_ENV === 'production';
 
 /**
- * Singleton instance of PrismaClient to prevent connection exhaustion in dev.
+ * Resolves the Prisma database URL, preferring isolated preview variables on Vercel previews.
+ */
+function resolvePrismaDatabaseUrl(): string | undefined {
+  if (isBrowser) return undefined;
+  const env = process.env;
+  if (env.VERCEL_ENV === 'preview') {
+    const previewUrl =
+      env.PREVIEW_DATABASE_URL ||
+      env.PREVIEW_POSTGRES_PRISMA_URL ||
+      env.PREVIEW_POSTGRES_URL ||
+      env.PREVIEW_POSTGRES_URL_NON_POOLING;
+    if (previewUrl) return previewUrl;
+  }
+  return (
+    env.DATABASE_URL ||
+    env.POSTGRES_PRISMA_URL ||
+    env.POSTGRES_URL ||
+    env.POSTGRES_URL_NON_POOLING ||
+    env.LOCAL_POSTGRES_URL
+  );
+}
+
+const databaseUrl = resolvePrismaDatabaseUrl();
+
+/**
+ * Singleton instance of PrismaClient shared by core services and the OSS server.
  */
 export const prisma: PrismaClient =
   globalThis.globalPrisma ||
   new PrismaClient({
+    ...(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : {}),
     ...(isBrowser ? {} : { log: isDev ? ['query', 'error', 'warn'] : ['error'] }),
   });
 

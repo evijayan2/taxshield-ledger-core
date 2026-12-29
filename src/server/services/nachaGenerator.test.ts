@@ -146,13 +146,20 @@ describe('NACHA Direct Deposit Generator & Payroll Integration (Story 4)', () =>
       } as unknown as Employee;
     }
 
-    function makeStub(id: string, empId: string, gross: number, net: number, method: 'ACH' | 'CHECK' = 'ACH') {
+    function makeStub(
+      id: string,
+      empId: string,
+      gross: number,
+      net: number,
+      method: 'ACH' | 'CHECK' = 'ACH',
+      status: 'PENDING' | 'PAID' | 'PROCESSING' = 'PENDING'
+    ) {
       return {
         id, payrollRunId: 'run-01', employeeId: empId, periodStart: '2026-11-01', periodEnd: '2026-11-15',
         payDate: '2026-11-20', hoursWorked: 80, overtimeHours: 0, hourlyRate: 35, grossEarnings: gross,
         federalIncomeTax: 250, socialSecurityTax: 173.6, medicareTax: 40.6, stateIncomeTax: 85.96,
         localTax: 56, totalTaxes: gross - net, netPay: net, totalEmployerTaxes: 329,
-        totalCompanyCost: gross + 329, disbursementMethod: method, disbursementStatus: 'PENDING',
+        totalCompanyCost: gross + 329, disbursementMethod: method, disbursementStatus: status,
         createdAt: '2026-11-16T00:00:00Z',
       } as unknown as PayStub;
     }
@@ -205,6 +212,39 @@ describe('NACHA Direct Deposit Generator & Payroll Integration (Story 4)', () =>
           effectiveEntryDate: '2026-11-20',
         })
       ).toThrow(NachaValidationError);
+    });
+
+    it('should exclude PAID paystubs even in a replacement batch', () => {
+      const stubs = [
+        makeStub('stub-paid', 'emp-1', 2800, 2193.84, 'ACH', 'PAID'),
+        makeStub('stub-pending', 'emp-2', 3200, 2472.96, 'ACH', 'PENDING'),
+      ];
+      const result = generatePayrollNachaBatch(mockCompany, stubs, mockEmployees, {
+        effectiveEntryDate: '2026-11-20',
+        includeProcessingStubs: true,
+      });
+      expect(result.entryCount).toBe(1);
+      expect(result.updatedPayStubs.map((p) => p.payStubId)).toEqual(['stub-pending']);
+    });
+
+    it('should exclude PROCESSING paystubs unless the caller replaces the prior batch', () => {
+      const stubs = [
+        makeStub('stub-processing', 'emp-1', 2800, 2193.84, 'ACH', 'PROCESSING'),
+        makeStub('stub-pending', 'emp-2', 3200, 2472.96, 'ACH', 'PENDING'),
+      ];
+      const normal = generatePayrollNachaBatch(mockCompany, stubs, mockEmployees, {
+        effectiveEntryDate: '2026-11-20',
+      });
+      expect(normal.updatedPayStubs.map((p) => p.payStubId)).toEqual(['stub-pending']);
+
+      const replacement = generatePayrollNachaBatch(mockCompany, stubs, mockEmployees, {
+        effectiveEntryDate: '2026-11-20',
+        includeProcessingStubs: true,
+      });
+      expect(replacement.updatedPayStubs.map((p) => p.payStubId)).toEqual([
+        'stub-processing',
+        'stub-pending',
+      ]);
     });
   });
 });

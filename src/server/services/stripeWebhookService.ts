@@ -19,6 +19,20 @@ export interface StripeWebhookSessionPayload {
   };
 }
 
+export interface StripeWebhookPaymentIntentPayload {
+  id: string;
+  status?: string;
+  amount: number; // in cents
+  amount_received?: number; // in cents
+  currency: string;
+  metadata?: {
+    companyId?: string;
+    invoiceId?: string;
+    taxYearId?: string;
+    paymentMethodType?: 'card' | 'ach';
+  };
+}
+
 export interface SplitSettlementResult {
   invoiceId: string;
   invoiceNumber: string;
@@ -94,8 +108,8 @@ export function verifyStripeSignature(
 
 /**
  * Atomically processes a completed Stripe checkout session and posts split ledger entries.
- * Enforces payment_status === 'paid', currency === 'usd', exact integer-cent match,
- * legal invoice status transition, and atomic updateMany replay guard.
+ * Enforces payment_status === 'paid', currency === 'usd', integer-cent match against
+ * the remaining invoice balance, legal invoice status transition, and atomic replay guard.
  * @param eventId Unique Stripe event ID for idempotency deduplication.
  * @param session Parsed session payload.
  * @returns Settlement breakdown.
@@ -145,12 +159,18 @@ export async function processStripeCheckoutCompleted(
     throw new Error(`Cannot settle invoice ${invoiceId}: invalid transition from ${currentStatus} to PAID.`);
   }
 
-  const expectedCents = toCents(invoice.totalAmount, 'invoice.totalAmount');
-  if (session.amount_total !== expectedCents) {
+  const totalCents = toCents(invoice.totalAmount, 'invoice.totalAmount');
+  const alreadyPaidCents = invoice.amountPaid ? toCents(invoice.amountPaid, 'invoice.amountPaid') : 0;
+  const remainingCents = Math.max(totalCents - alreadyPaidCents, 0);
+  if (session.amount_total < remainingCents) {
     throw new Error(`Stripe session amount mismatch for invoice ${invoiceId}.`);
+  }
+  if (session.amount_total > remainingCents) {
+    throw new Error(`Stripe session amount exceeds remaining balance for invoice ${invoiceId}.`);
   }
 
   const grossAmount = fromCents(session.amount_total);
+  const totalPaidAmount = fromCents(alreadyPaidCents + session.amount_total);
   const rail = session.metadata?.paymentMethodType === 'ach' ? 'ach' : 'card';
   const merchantFee = calculateStripeFee(grossAmount, rail);
   const netDeposit = fromCents(session.amount_total - toCents(merchantFee, 'merchantFee'));
@@ -166,7 +186,7 @@ export async function processStripeCheckoutCompleted(
         },
         data: {
           status: 'PAID',
-          amountPaid: grossAmount,
+          amountPaid: totalPaidAmount,
           stripePaymentId: session.payment_intent || session.id,
         },
       });
@@ -212,7 +232,7 @@ export async function processStripeCheckoutCompleted(
       entityId: invoiceId,
       action: 'UPDATE',
       actorId: 'STRIPE_WEBHOOK',
-      newState: { status: 'PAID', grossAmount, merchantFee, netDeposit, eventId },
+      newState: { status: 'PAID', grossAmount, amountPaid: totalPaidAmount, merchantFee, netDeposit, eventId },
       reason: `Settled via Stripe ${rail.toUpperCase()}; fee recorded under Schedule C Line 10`,
     });
 
@@ -229,4 +249,35 @@ export async function processStripeCheckoutCompleted(
     logError('Failed processing Stripe webhook settlement', error, { invoiceId, eventId });
     throw error;
   }
+}
+
+/**
+ * Settles an invoice from a Stripe `payment_intent.succeeded` event.
+ * Maps PaymentIntent fields (`amount_received`/`amount`, `currency`, `metadata`)
+ * to the checkout settlement path so both Stripe event shapes work.
+ * @param eventId Unique Stripe event ID for idempotency deduplication.
+ * @param paymentIntent Parsed PaymentIntent payload.
+ * @returns Settlement breakdown.
+ */
+export async function processStripePaymentIntent(
+  eventId: string,
+  paymentIntent: StripeWebhookPaymentIntentPayload
+): Promise<SplitSettlementResult> {
+  if (!paymentIntent || typeof paymentIntent !== 'object') {
+    throw new Error('Stripe PaymentIntent payload is missing.');
+  }
+  if (paymentIntent.status !== 'succeeded') {
+    throw new Error(`Stripe PaymentIntent ${paymentIntent.id} is not succeeded.`);
+  }
+  const settledCents =
+    typeof paymentIntent.amount_received === 'number' ? paymentIntent.amount_received : paymentIntent.amount;
+  const session: StripeWebhookSessionPayload = {
+    id: paymentIntent.id,
+    payment_status: 'paid',
+    amount_total: settledCents,
+    currency: paymentIntent.currency,
+    payment_intent: paymentIntent.id,
+    metadata: paymentIntent.metadata,
+  };
+  return processStripeCheckoutCompleted(eventId, session);
 }

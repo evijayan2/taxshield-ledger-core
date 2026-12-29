@@ -20,6 +20,7 @@ export * from './lib/dateUtils';
 export * from './lib/logger';
 export * from './lib/audit';
 export * from './lib/money';
+export { prisma } from './lib/prisma';
 export * from './server/services/invoicingService';
 export * from './server/services/stripeWebhookService';
 export * from './server/services/contractorComplianceService';

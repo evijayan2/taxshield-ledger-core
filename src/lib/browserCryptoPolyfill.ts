@@ -57,6 +57,20 @@ export const randomUUID = (): string => {
   });
 };
 
+export const createHmac = (algorithm: string, key: string | Uint8Array) => {
+  if (typeof process !== 'undefined' && typeof (process as any).getBuiltinModule === 'function') {
+    return (process as any).getBuiltinModule('crypto').createHmac(algorithm, key);
+  }
+  throw new Error('createHmac is not available in browser environment');
+};
+
+export const timingSafeEqual = (a: Uint8Array, b: Uint8Array) => {
+  if (typeof process !== 'undefined' && typeof (process as any).getBuiltinModule === 'function') {
+    return (process as any).getBuiltinModule('crypto').timingSafeEqual(a, b);
+  }
+  throw new Error('timingSafeEqual is not available in browser environment');
+};
+
 export const createCipheriv = (...args: any[]) => {
   if (typeof process !== 'undefined' && typeof (process as any).getBuiltinModule === 'function') {
     return (process as any).getBuiltinModule('crypto').createCipheriv(...args);
@@ -75,6 +89,8 @@ export default {
   createHash,
   randomBytes,
   randomUUID,
+  createHmac,
+  timingSafeEqual,
   createCipheriv,
   createDecipheriv,
 };

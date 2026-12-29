@@ -211,10 +211,22 @@ function buildNachaEntriesFromPayStubs(
 
 /**
  * Validates company routing info and filters qualifying ACH paystubs.
+ * PAID stubs are always excluded. PROCESSING stubs are excluded unless the
+ * caller explicitly replaces the prior batch (`includeProcessingStubs`).
  */
-function getValidAchPayStubs(company: Company, payStubs: PayStub[]): PayStub[] {
+function getValidAchPayStubs(
+  company: Company,
+  payStubs: PayStub[],
+  includeProcessingStubs = false
+): PayStub[] {
   if (!company.routingNumber) throw new NachaValidationError('Company routing number is required');
-  const achPayStubs = payStubs.filter(ps => ps.disbursementMethod === 'ACH' && ps.netPay > 0);
+  const achPayStubs = payStubs.filter(ps => {
+    if (ps.disbursementMethod !== 'ACH' || !(ps.netPay > 0)) return false;
+    const status = String(ps.disbursementStatus || '').toUpperCase();
+    if (status === 'PAID') return false;
+    if (status === 'PROCESSING' && !includeProcessingStubs) return false;
+    return true;
+  });
   if (achPayStubs.length === 0) throw new NachaValidationError('No qualifying ACH paystubs found in payroll run');
   return achPayStubs;
 }
@@ -231,9 +243,11 @@ export function generatePayrollNachaBatch(
     fileIdModifier?: string;
     companyEntryDescription?: string;
     batchNumber?: number;
+    /** Include PROCESSING stubs only when explicitly replacing their prior batch. */
+    includeProcessingStubs?: boolean;
   }
 ): PayrollNachaBatchResult {
-  const achPayStubs = getValidAchPayStubs(company, payStubs);
+  const achPayStubs = getValidAchPayStubs(company, payStubs, options.includeProcessingStubs === true);
   const empMap = new Map<string, Employee>();
   employees.forEach(e => empMap.set(e.id, e));
   const odfi8 = cleanDigits(company.routingNumber).slice(0, 8);

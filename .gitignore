@@ -5,5 +5,5 @@ dist/
 .DS_Store
 *.pdf
 *.traineddata
-pnpm-lock.yaml
+# pnpm-lock.yaml removed from ignore
 

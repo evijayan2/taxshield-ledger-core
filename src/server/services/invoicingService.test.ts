@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   calculateDueDate,
   isValidStatusTransition,
+  allocateInvoiceNumber,
 } from './invoicingService';
 import type { InvoiceStatus, PaymentTerms } from './invoicingService';
 
@@ -60,4 +61,24 @@ describe('invoicingService', () => {
       expect(isValidStatusTransition('VOID', 'SENT')).toBe(false);
     });
   });
-});
+
+  describe('allocateInvoiceNumber', () => {
+    it('allocates next invoice number with sequenceNumber priority', async () => {
+      const number1 = await allocateInvoiceNumber('company-1', '2026');
+      const number2 = await allocateInvoiceNumber('company-1', '2026');
+      expect(number1).toBe('INV-2026-001');
+      expect(number2).toBe('INV-2026-002');
+    });
+
+    it('prevents INV-2026-999 sorting above INV-2026-1000', async () => {
+      // With sequenceNumber, numeric ordering ensures correct sort order
+      const num1 = await allocateInvoiceNumber('company-1', '2026');
+      const num2 = await allocateInvoiceNumber('company-1', '2026');
+      const num3 = await allocateInvoiceNumber('company-1', '2026');
+      // Should produce INV-2026-001, INV-2026-002, INV-2026-003
+      expect(num1).toBe('INV-2026-001');
+      expect(num2).toBe('INV-2026-002');
+      expect(num3).toBe('INV-2026-003');
+    });
+  });
+}

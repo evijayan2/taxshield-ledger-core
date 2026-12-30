@@ -162,7 +162,7 @@ export async function processStripeCheckoutCompleted(
   const totalCents = toCents(invoice.totalAmount, 'invoice.totalAmount');
   const alreadyPaidCents = invoice.amountPaid ? toCents(invoice.amountPaid, 'invoice.amountPaid') : 0;
   const remainingCents = Math.max(totalCents - alreadyPaidCents, 0);
-  if (session.amount_total < remainingCents) {
+  if (session.amount_total <= 0) {
     throw new Error(`Stripe session amount mismatch for invoice ${invoiceId}.`);
   }
   if (session.amount_total > remainingCents) {
@@ -175,6 +175,13 @@ export async function processStripeCheckoutCompleted(
   const merchantFee = calculateStripeFee(grossAmount, rail);
   const netDeposit = fromCents(session.amount_total - toCents(merchantFee, 'merchantFee'));
 
+  const isPartialPayment = session.amount_total < remainingCents;
+  const finalStatus: InvoiceStatus = isPartialPayment ? 'PARTIALLY_PAID' : 'PAID';
+
+  if (!isValidStatusTransition(currentStatus, finalStatus)) {
+    throw new Error(`Cannot settle invoice ${invoiceId}: invalid transition from ${currentStatus} to ${finalStatus}.`);
+  }
+
   try {
     const settled = await prisma.$transaction(async (tx) => {
       // 1. Atomic conditional claim prevents concurrent replay/double-processing
@@ -185,13 +192,23 @@ export async function processStripeCheckoutCompleted(
           status: { in: ['SENT', 'VIEWED', 'OVERDUE', 'PARTIALLY_PAID'] },
         },
         data: {
-          status: 'PAID',
+          status: finalStatus,
           amountPaid: totalPaidAmount,
           stripePaymentId: session.payment_intent || session.id,
         },
       });
 
       if (claim.count !== 1) {
+        // Duplicate - invoice already settled; still record audit inside transaction
+        await recordAuditLog({
+          companyId,
+          entityType: 'INVOICE',
+          entityId: invoiceId,
+          action: 'UPDATE',
+          actorId: 'STRIPE_WEBHOOK',
+          newState: { status: finalStatus, grossAmount, amountPaid: totalPaidAmount, merchantFee, netDeposit, eventId },
+          reason: `Settled via Stripe ${rail.toUpperCase()}; fee recorded under Schedule C Line 10 (duplicate settlement ignored)`,
+        });
         return false;
       }
 
@@ -210,6 +227,17 @@ export async function processStripeCheckoutCompleted(
         },
       });
 
+      // 3. Immutable audit trail - now inside transaction
+      await recordAuditLog({
+        companyId,
+        entityType: 'INVOICE',
+        entityId: invoiceId,
+        action: 'UPDATE',
+        actorId: 'STRIPE_WEBHOOK',
+        newState: { status: finalStatus, grossAmount, amountPaid: totalPaidAmount, merchantFee, netDeposit, eventId },
+        reason: `Settled via Stripe ${rail.toUpperCase()}; fee recorded under Schedule C Line 10`,
+      });
+
       return true;
     });
 
@@ -224,17 +252,6 @@ export async function processStripeCheckoutCompleted(
         isDuplicate: true,
       };
     }
-
-    // 3. Immutable audit trail
-    await recordAuditLog({
-      companyId,
-      entityType: 'INVOICE',
-      entityId: invoiceId,
-      action: 'UPDATE',
-      actorId: 'STRIPE_WEBHOOK',
-      newState: { status: 'PAID', grossAmount, amountPaid: totalPaidAmount, merchantFee, netDeposit, eventId },
-      reason: `Settled via Stripe ${rail.toUpperCase()}; fee recorded under Schedule C Line 10`,
-    });
 
     logInfo('Stripe webhook settlement completed', { invoiceId, grossAmount, merchantFee, netDeposit });
     return {

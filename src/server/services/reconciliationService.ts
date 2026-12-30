@@ -391,7 +391,57 @@ export function reconcileBankBatch(
   let unmatched = 0;
   let duplicate = 0;
 
+  // Track fingerprints seen within this batch to handle duplicate rows in the same file
+  const inBatchFingerprints = new Set<string>(existingFingerprints);
+
   for (const row of parsedRows) {
+    // Check if fingerprint is already seen in this batch (including previously processed rows)
+    if (inBatchFingerprints.has(row.fingerprint)) {
+      // Classify as duplicate without running the full matching logic
+      const classification = {
+        status: 'DUPLICATE' as const,
+        confidenceScore: 1.0,
+        matchNotes: 'Duplicate row within same import batch.',
+      };
+
+      const status = classification.status;
+      if (status === 'DUPLICATE') duplicate++;
+
+      const transaction: BankTransaction = {
+        id: crypto.randomUUID(),
+        companyId,
+        batchId,
+        fingerprint: row.fingerprint,
+        postedDate: row.date,
+        rawDescription: row.rawDescription,
+        cleanPayee: row.cleanPayee,
+        amount: row.amount,
+        transactionType: row.transactionType,
+        reconciliationStatus: classification.status,
+        matchedEntityType: null,
+        matchedEntityId: null,
+        confidenceScore: classification.confidenceScore,
+        matchNotes: classification.matchNotes || null,
+        reconciledAt: null,
+        reconciledBy: null,
+        createdAt: new Date().toISOString(),
+      };
+
+      reconciledRows.push({
+        transaction,
+        reconciliationStatus: classification.status,
+        matchedEntityType: null,
+        matchedEntityId: null,
+        confidenceScore: classification.confidenceScore,
+        matchNotes: classification.matchNotes,
+        candidates: [],
+      });
+      continue; // Skip the rest of the loop, fingerprint already tracked
+    }
+
+    // Add fingerprint to in-batch set so subsequent rows in this batch are recognized as duplicates
+    inBatchFingerprints.add(row.fingerprint);
+
     const candidates = findCandidateMatches(
       {
         amount: row.amount,

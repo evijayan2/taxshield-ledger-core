@@ -24,12 +24,11 @@ const MAX_NACHA_ENTRY_DOLLARS = 10_000_000;
 
 /**
  * Parses a strict YYYY-MM-DD date string into a local Date without UTC day-shift.
- * Throws NachaValidationError on invalid date strings (no silent fallback to today).
+ * Throws NachaValidationError on invalid date strings or missing input (no fallback to today).
  */
 function parseLocalDate(dateVal?: string | Date | null, label = 'date'): Date {
   if (dateVal === undefined || dateVal === null || dateVal === '') {
-    const now = new Date();
-    return new Date(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    throw new NachaValidationError(`Invalid ${label}: effective date is required (no fallback to today)`);
   }
   if (dateVal instanceof Date) {
     if (Number.isNaN(dateVal.getTime())) {

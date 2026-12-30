@@ -64,11 +64,21 @@ type PrismaTx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
 /**
  * Allocates the next sequential invoice number for a company and fiscal year inside a transaction.
- * Uses the highest existing sequence suffix rather than row count to avoid gaps/collisions after deletes.
+ * Uses the highest existing sequenceNumber rather than row count to avoid gaps/collisions after deletes.
+ * Falls back to invoiceNumber suffix parsing for backward compatibility.
  */
 async function allocateNextInvoiceNumberTx(tx: PrismaTx, companyId: string, year: string): Promise<string> {
   const prefix = `INV-${year}-`;
-  const latest = await tx.invoice.findFirst({
+  const latestBySeq = await tx.invoice.findFirst({
+    where: {
+      companyId,
+      sequenceNumber: { not: null },
+    },
+    orderBy: { sequenceNumber: 'desc' },
+    select: { sequenceNumber: true },
+  });
+
+  const latestByNum = await tx.invoice.findFirst({
     where: {
       companyId,
       invoiceNumber: { startsWith: prefix },
@@ -78,8 +88,10 @@ async function allocateNextInvoiceNumberTx(tx: PrismaTx, companyId: string, year
   });
 
   let nextNum = 1;
-  if (latest?.invoiceNumber) {
-    const suffix = latest.invoiceNumber.slice(prefix.length);
+  if (latestBySeq?.sequenceNumber !== null && typeof latestBySeq.sequenceNumber === 'number') {
+    nextNum = latestBySeq.sequenceNumber + 1;
+  } else if (latestByNum?.invoiceNumber) {
+    const suffix = latestByNum.invoiceNumber.slice(prefix.length);
     const parsed = Number.parseInt(suffix, 10);
     if (Number.isInteger(parsed) && parsed >= 1) {
       nextNum = parsed + 1;
@@ -123,6 +135,29 @@ export async function createInvoice(
   }
   const computedDueDate = input.dueDate || calculateDueDate(input.issueDate, input.paymentTerms);
   const fiscalYear = String(issueParts.year);
+
+  // PE-16: Verify customer and tax-year ownership scoped to company
+  const customer = await prisma.customer.findFirst({
+    where: {
+      id: input.customerId,
+      companyId,
+    },
+  });
+
+  if (!customer) {
+    throw new Error(`Customer ${input.customerId} not found in company ${companyId}.`);
+  }
+
+  const taxYear = await prisma.taxYear.findFirst({
+    where: {
+      id: input.taxYearId,
+      companyId,
+    },
+  });
+
+  if (!taxYear) {
+    throw new Error(`Tax year ${input.taxYearId} not found in company ${companyId}.`);
+  }
 
   let subtotalCents = 0;
   const computedLineItems = input.lineItems.map((item, idx) => {
@@ -185,7 +220,7 @@ export async function createInvoice(
             },
           },
           include: { lineItems: true, customer: true },
-        });
+        } as any);
       });
 
       await recordAuditLog({
@@ -222,6 +257,8 @@ export async function createInvoice(
 
 /**
  * Transitions an invoice's lifecycle status with audit recording.
+ * Uses a conditional update on the prior status within a transaction to prevent
+ * check-then-act race conditions from concurrent status updates.
  * @param companyId Scoped company UUID.
  * @param invoiceId Invoice UUID.
  * @param actorId Authenticated user ID.
@@ -236,23 +273,48 @@ export async function updateInvoiceStatus(
   newStatus: InvoiceStatus,
   reason?: string
 ): Promise<Invoice> {
-  const existing = await prisma.invoice.findFirst({
-    where: { id: invoiceId, companyId },
-    include: { lineItems: true, customer: true },
+  const [updated] = await prisma.$transaction(async (tx) => {
+    const result = await tx.invoice.updateMany({
+      where: {
+        id: invoiceId,
+        companyId,
+        status: { notIn: ['VOID'] }, // Cannot transition from VOID
+      },
+      data: { status: newStatus },
+    });
+
+    if (result.count === 0) {
+      // Either the invoice was already transitioned, or it's VOID
+      const existing = await tx.invoice.findFirst({
+        where: { id: invoiceId, companyId },
+        select: { status: true },
+      });
+      throw new Error(
+        existing?.status === 'VOID'
+          ? `Invoice ${invoiceId} is already VOID and cannot be transitioned`
+          : `Invoice ${invoiceId} status is already ${existing?.status}; cannot transition to ${newStatus}`
+      );
+    }
+
+    const existing = await prisma.invoice.findFirst({
+      where: { id: invoiceId, companyId },
+      include: { lineItems: true, customer: true },
+    });
+
+    if (!existing) {
+      throw new Error(`Invoice ${invoiceId} not found`);
+    }
+
+    if (!isValidStatusTransition(existing.status as InvoiceStatus, newStatus)) {
+      throw new Error(`Illegal invoice state transition from ${existing.status} to ${newStatus}`);
+    }
+
+    return [existing];
   });
 
-  if (!existing) {
-    throw new Error(`Invoice ${invoiceId} not found`);
-  }
-
-  const currentStatus = existing.status as InvoiceStatus;
-  if (!isValidStatusTransition(currentStatus, newStatus)) {
-    throw new Error(`Illegal invoice state transition from ${currentStatus} to ${newStatus}`);
-  }
-
-  const updated = await prisma.invoice.update({
-    where: { id: invoiceId },
-    data: { status: newStatus },
+  // Record audit log outside the transaction to avoid holding locks
+  const existing = await prisma.invoice.findFirst({
+    where: { id: invoiceId, companyId },
     include: { lineItems: true, customer: true },
   });
 
@@ -262,12 +324,12 @@ export async function updateInvoiceStatus(
     entityId: invoiceId,
     action: 'UPDATE',
     actorId,
-    previousState: { status: currentStatus },
+    previousState: { status: existing?.status },
     newState: { status: newStatus },
     reason: reason || `Updated invoice status to ${newStatus}`,
   });
 
-  return mapInvoiceRecord(updated);
+  return mapInvoiceRecord(existing!);
 }
 
 /**

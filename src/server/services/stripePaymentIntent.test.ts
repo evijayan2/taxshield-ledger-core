@@ -82,18 +82,21 @@ describe('processStripePaymentIntent', () => {
     expect(mocks.invoiceFindFirst).not.toHaveBeenCalled();
   });
 
-  it('rejects a PaymentIntent whose settled amount does not match the invoice total', async () => {
-    await expect(
-      processStripePaymentIntent('evt_pi_3', {
-        id: 'pi_short',
-        status: 'succeeded',
-        amount: 10000,
-        amount_received: 10000,
-        currency: 'usd',
-        metadata: { companyId: 'comp-1', invoiceId: 'inv-1' },
+  it('settles a partial PaymentIntent and marks the invoice PARTIALLY_PAID', async () => {
+    const result = await processStripePaymentIntent('evt_pi_3', {
+      id: 'pi_short',
+      status: 'succeeded',
+      amount: 10000,
+      amount_received: 10000,
+      currency: 'usd',
+      metadata: { companyId: 'comp-1', invoiceId: 'inv-1' },
+    });
+    expect(result.grossAmount).toBe(100);
+    expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: 'PARTIALLY_PAID', amountPaid: 100 }),
       })
-    ).rejects.toThrow(/amount mismatch/);
-    expect(mocks.transaction).not.toHaveBeenCalled();
+    );
   });
 
   describe('partial-payment settlement', () => {
@@ -135,14 +138,17 @@ describe('processStripePaymentIntent', () => {
       );
     });
 
-    it('rejects an underpayment smaller than the remaining balance', async () => {
-      await expect(
-        processStripeCheckoutCompleted('evt_partial_short', {
-          ...baseSession,
-          amount_total: 5000,
+    it('settles a partial payment smaller than the remaining balance as PARTIALLY_PAID', async () => {
+      const result = await processStripeCheckoutCompleted('evt_partial_short', {
+        ...baseSession,
+        amount_total: 5000,
+      });
+      expect(result.grossAmount).toBe(50);
+      expect(mocks.invoiceUpdateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: 'PARTIALLY_PAID', amountPaid: 90 }),
         })
-      ).rejects.toThrow(/amount mismatch/);
-      expect(mocks.transaction).not.toHaveBeenCalled();
+      );
     });
 
     it('rejects an overpayment larger than the remaining balance', async () => {

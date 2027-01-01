@@ -239,6 +239,7 @@ export function generatePayrollNachaBatch(
   employees: Employee[],
   options: {
     effectiveEntryDate: string;
+    fileCreationDate?: string;
     fileIdModifier?: string;
     companyEntryDescription?: string;
     batchNumber?: number;
@@ -269,6 +270,7 @@ export function generatePayrollNachaBatch(
     entries,
     {
       effectiveEntryDate: options.effectiveEntryDate,
+      fileCreationDate: options.fileCreationDate || options.effectiveEntryDate,
       fileIdModifier: options.fileIdModifier || 'A',
       companyEntryDescription: options.companyEntryDescription || 'PAYROLL',
       batchNumber: options.batchNumber || 1,

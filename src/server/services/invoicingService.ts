@@ -88,7 +88,7 @@ async function allocateNextInvoiceNumberTx(tx: PrismaTx, companyId: string, year
   });
 
   let nextNum = 1;
-  if (latestBySeq?.sequenceNumber !== null && typeof latestBySeq.sequenceNumber === 'number') {
+  if (latestBySeq && typeof latestBySeq.sequenceNumber === 'number') {
     nextNum = latestBySeq.sequenceNumber + 1;
   } else if (latestByNum?.invoiceNumber) {
     const suffix = latestByNum.invoiceNumber.slice(prefix.length);

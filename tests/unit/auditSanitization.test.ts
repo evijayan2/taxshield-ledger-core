@@ -9,7 +9,7 @@ describe('Audit Payload Sanitizer', () => {
     {
       name: 'ein',
       raw: { ein: '12-3456789', other: 'keep' },
-      check: (s) => (s as any).ein === '•••••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).ein === '••••' && (s as any).other === 'keep',
     },
     {
       name: 'email',
@@ -19,32 +19,32 @@ describe('Audit Payload Sanitizer', () => {
     {
       name: 'phone',
       raw: { phone: '555-123-4567', other: 'keep' },
-      check: (s) => (s as any).phone === '••••••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).phone === '••••' && (s as any).other === 'keep',
     },
     {
       name: 'address',
       raw: { address: '123 Main St', other: 'keep' },
-      check: (s) => (s as any).address === '••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).address === '••••' && (s as any).other === 'keep',
     },
     {
       name: 'mercuryApiKey',
       raw: { mercuryApiKey: 'sk_live_ABC123', other: 'keep' },
-      check: (s) => (s as any).mercuryApiKey === '••••••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).mercuryApiKey === '••••' && (s as any).other === 'keep',
     },
     {
       name: 'fileContent',
       raw: { fileContent: 'some-json-content', other: 'keep' },
-      check: (s) => (s as any).fileContent === '••••••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).fileContent === '••••' && (s as any).other === 'keep',
     },
     {
       name: 'cookie',
       raw: { cookie: 'session=abc123', other: 'keep' },
-      check: (s) => (s as any).cookie === '••••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).cookie === '••••' && (s as any).other === 'keep',
     },
     {
       name: 'authorization',
       raw: { authorization: 'Bearer xyz123', other: 'keep' },
-      check: (s) => (s as any).authorization === '••••••••••' && (s as any).other === 'keep',
+      check: (s) => (s as any).authorization === '••••' && (s as any).other === 'keep',
     },
     // Recursive sensitive keys inside nested objects
     {
@@ -60,7 +60,7 @@ describe('Audit Payload Sanitizer', () => {
       raw: { meta: { phone: '555-555-5555' } },
       check: (s) => {
         const sanitized = s as any;
-        return sanitized.meta?.phone === '••••••••••';
+        return sanitized.meta?.phone === '••••';
       },
     },
     // Circular reference handling

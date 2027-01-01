@@ -496,7 +496,7 @@ export async function ingestPackageIntoLedger(
         result.rulesIngested++;
         result.versionsCreated += count;
       }
-    });
+    }, { maxWait: 10_000, timeout: 60_000 });
     if (options.companyId) {
       await recordAuditLog({
         companyId: options.companyId,

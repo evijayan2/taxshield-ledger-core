@@ -63,14 +63,16 @@ describe('invoicingService', () => {
   });
 
   describe('allocateInvoiceNumber', () => {
-    it('allocates next invoice number with sequenceNumber priority', async () => {
+    const itDb = process.env.DATABASE_URL ? it : it.skip;
+
+    itDb('allocates next invoice number with sequenceNumber priority', async () => {
       const number1 = await allocateInvoiceNumber('company-1', '2026');
       const number2 = await allocateInvoiceNumber('company-1', '2026');
       expect(number1).toBe('INV-2026-001');
       expect(number2).toBe('INV-2026-002');
     });
 
-    it('prevents INV-2026-999 sorting above INV-2026-1000', async () => {
+    itDb('prevents INV-2026-999 sorting above INV-2026-1000', async () => {
       // With sequenceNumber, numeric ordering ensures correct sort order
       const num1 = await allocateInvoiceNumber('company-1', '2026');
       const num2 = await allocateInvoiceNumber('company-1', '2026');

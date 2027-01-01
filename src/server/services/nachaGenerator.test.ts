@@ -74,6 +74,7 @@ describe('NACHA Direct Deposit Generator & Payroll Integration (Story 4)', () =>
     it('should compute entry hash correctly with 10-digit rollover modulo 10^10', () => {
       const result = generateNachaFile(testCompany, testEntries, {
         effectiveEntryDate: '2026-11-25',
+        fileCreationDate: '2026-11-25',
       });
       expect(result.entryHash).toBe('0015200029');
     });
@@ -88,6 +89,7 @@ describe('NACHA Direct Deposit Generator & Payroll Integration (Story 4)', () =>
       ];
       const result = generateNachaFile(testCompany, sixEntries, {
         effectiveEntryDate: '2026-11-25',
+        fileCreationDate: '2026-11-25',
       });
       expect(result.lineCount).toBe(10);
       expect(result.blockCount).toBe(1);
@@ -106,6 +108,7 @@ describe('NACHA Direct Deposit Generator & Payroll Integration (Story 4)', () =>
       ];
       const result = generateNachaFile(testCompany, sevenEntries, {
         effectiveEntryDate: '2026-11-25',
+        fileCreationDate: '2026-11-25',
       });
       expect(result.lineCount).toBe(20);
       expect(result.blockCount).toBe(2);

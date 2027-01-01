@@ -107,8 +107,6 @@ describe('Audit Payload Sanitizer', () => {
   ];
 
   // Run each test case
-  SENSITIVE_KEY_PATTERN = /^(ein|email|phone|address|mercuryApiKey|fileContent|cookie|authorization)$/i;
-
   for (const tc of sensitiveTestCases) {
     it(`should redact ${tc.name}`, () => {
       const raw = tc.raw as Record<string, unknown>;
